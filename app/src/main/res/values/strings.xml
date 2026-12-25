@@ -22,42 +22,49 @@
     <string name="status_session_error">خطای نشست: %1$s</string>
 
     <string name="key_space">فاصله</string>
-    <string name="cd_mic">شروع یا توقف ضبط صدا</string>
+    <string name="key_zwnj">نیم‌فاصله</string>
+    <string name="cd_mic">شروع یا توقف ضبط صدا (لمس طولانی: تغییر حالت FA / EN+FA)</string>
     <string name="cd_globe">تغییر زبان / کیبورد</string>
     <string name="cd_settings">تنظیمات</string>
     <string name="cd_backspace">حذف</string>
     <string name="cd_enter">تأیید / خط جدید</string>
     <string name="cd_emoji">ایموجی</string>
     <string name="cd_keyboard">برگشت به کیبورد</string>
-    <string name="cd_palette">رنگ کیبورد</string>
     <string name="cd_shift">شیفت</string>
     <string name="cd_clipboard">کلیپ‌بورد</string>
-    <string name="cd_cursor">جابه‌جایی مکان‌نما</string>
+    <string name="cd_zwnj">نیم‌فاصله</string>
+    <string name="cd_paste">چسباندن</string>
 
     <string name="label_space_fa">فارسی</string>
     <string name="label_space_en">English</string>
     <string name="label_back_to_keyboard">برگشت به کیبورد</string>
-    <string name="theme_picker_title">رنگ کیبورد</string>
-    <string name="theme_presets_label">تم‌های آماده</string>
-    <string name="theme_mode_light">روشن</string>
-    <string name="theme_mode_dark">تیره</string>
-    <string name="theme_height_label">ارتفاع کیبورد</string>
-    <string name="theme_reset">بازنشانی</string>
-    <string name="theme_open_settings">تنظیمات مدل‌ها و واژه‌نامه</string>
+    <string name="label_paste_preview">چسباندن: %1$s</string>
+    <string name="clipboard_empty">کلیپ‌بورد خالی است</string>
+    <string name="clipboard_clear_all">پاک کردن همه</string>
 
     <string name="settings_title">تنظیمات Eboard</string>
-    <string name="settings_subtitle">مبتنی بر TelegramMessenger/TinyASR — بدون نیاز به اینترنت و بدون مجوز شبکه</string>
+    <string name="settings_subtitle">مبتنی بر TelegramMessenger/TinyASR — کاملاً آفلاین و بدون مجوز اینترنت</string>
 
     <string name="section_setup">راه‌اندازی اولیه</string>
-    <string name="mic_permission_label">دسترسی میکروفون</string>
-    <string name="perm_granted">فعال</string>
-    <string name="perm_missing">نیاز به تأیید</string>
-    <string name="btn_grant_mic">اعطای دسترسی</string>
-    <string name="btn_enable_ime">فعال‌سازی کیبورد</string>
-    <string name="btn_pick_ime">انتخاب کیبورد</string>
+    <string name="step_mic_label">۱. دسترسی میکروفون</string>
+    <string name="step_enable_label">۲. فعال‌سازی کیبورد در سیستم</string>
+    <string name="step_select_label">۳. انتخاب به‌عنوان کیبورد فعلی</string>
+    <string name="perm_granted">انجام شد</string>
+    <string name="perm_missing">نیاز به اقدام</string>
+    <string name="btn_grant_mic">اعطا</string>
+    <string name="btn_enable_ime">فعال‌سازی</string>
+    <string name="btn_pick_ime">انتخاب</string>
+
+    <string name="section_appearance">ظاهر و حریم خصوصی</string>
+    <string name="theme_mode_label">حالت نمایش</string>
+    <string name="theme_mode_system">سیستم</string>
+    <string name="theme_mode_light">روشن</string>
+    <string name="theme_mode_dark">تیره</string>
+    <string name="btn_clear_user_dict">پاک‌سازی کلمات یادگرفته‌شده</string>
+    <string name="toast_user_dict_cleared">فرهنگ لغت شخصی پاک شد</string>
 
     <string name="section_glossary">واژه‌نامه تبدیل فارسی به انگلیسی</string>
-    <string name="glossary_hint">اصطلاحات پرکاربرد پزشکی و تکنولوژی که به فارسی گفته می‌شوند را به‌صورت آفلاین به شکل انگلیسی درون جمله تبدیل می‌کند.</string>
+    <string name="glossary_hint">به‌صورت پیش‌فرض خاموش است تا متن‌های عادی فارسی تغییر نکنند. در صورت نیاز به تبدیل اصطلاحات پزشکی یا فنی حین دیکته، فعالش کنید.</string>
     <string name="glossary_master_toggle">فعال‌سازی تبدیل خودکار</string>
     <string name="glossary_medical_toggle">دسته پزشکی و بالینی</string>
     <string name="glossary_tech_toggle">دسته تکنولوژی و هوش مصنوعی</string>
@@ -71,7 +78,7 @@
     <string name="hint_rule_target">معادل انگلیسی (مثال: Chest CT)</string>
     <string name="dialog_builtins_title">قوانین پیش‌فرض واژه‌نامه</string>
     <string name="dialog_reset_title">بازنشانی واژه‌نامه</string>
-    <string name="dialog_reset_message">تمام قوانین سفارشی حذف شده و تنظیمات دسته‌ها به حالت پیش‌فرض (فعال) برگردانده می‌شود.</string>
+    <string name="dialog_reset_message">تمام قوانین سفارشی حذف شده و واژه‌نامه به حالت پیش‌فرض (خاموش) برگردانده می‌شود.</string>
     <string name="btn_save">ذخیره</string>
     <string name="btn_cancel">انصراف</string>
     <string name="btn_delete">حذف</string>
@@ -81,7 +88,7 @@
     <string name="toast_glossary_reset">واژه‌نامه به حالت پیش‌فرض بازنشانی شد</string>
 
     <string name="section_models">مدل‌های آفلاین (.tzf.gz / .onnx.gz)</string>
-    <string name="models_hint">فایل‌های فشرده .gz یا بدون فشرده‌سازی را انتخاب کنید؛ برنامه به‌صورت خودکار آن‌ها را استخراج می‌کند.</string>
+    <string name="models_hint">فایل‌های فشرده .gz یا بدون فشرده‌سازی را انتخاب کنید؛ برنامه قبل از جایگزینی، فایل را اعتبارسنجی می‌کند.</string>
     <string name="model_fa_title">فارسی (fa.tzf.gz)</string>
     <string name="model_en_fa_title">دوزبانه انگلیسی + فارسی (en-fa.tzf.gz)</string>
     <string name="model_vad_title">تشخیص گفتار (silero_vad.onnx.gz)</string>
@@ -91,7 +98,7 @@
     <string name="drop_path_label">مسیر انتقال مستقیم با ADB:</string>
 
     <string name="section_license">مجوز و منابع</string>
-    <string name="license_body">این برنامه و کتابخانه/مدل‌های TinyASR تحت مجوز GPL-3.0-or-later منتشر می‌شوند. تشخیص فعالیت گفتار از Silero VAD (مجوز MIT) استفاده می‌کند. مدل‌های TinyASR عمدتاً روی YODAS v3 (CC BY 3.0) آموزش دیده‌اند.</string>
+    <string name="license_body">این برنامه و کتابخانه/مدل‌های TinyASR تحت مجوز GPL-3.0-or-later منتشر می‌شوند. تشخیص فعالیت گفتار از Silero VAD (مجوز MIT) استفاده می‌کند. مدل‌های TinyASR عمدتاً روی YODAS v3 (CC BY 3.0) آموزش دیده‌اند. دیکشنری‌های بسامدی پیشنهاد کلمه از FrequencyWords (مجوز CC BY-SA 4.0) تهیه و پاک‌سازی شده‌اند.</string>
 
     <string name="toast_mic_granted">دسترسی میکروفون فعال شد</string>
     <string name="toast_mic_denied">بدون دسترسی میکروفون ضبط صدا ممکن نیست</string>

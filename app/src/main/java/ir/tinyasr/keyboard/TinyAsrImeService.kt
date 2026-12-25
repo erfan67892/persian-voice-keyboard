@@ -4,11 +4,13 @@ import android.Manifest
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -17,6 +19,7 @@ import android.inputmethodservice.InputMethodService
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.text.InputType
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -24,6 +27,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.accessibility.AccessibilityManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputMethodManager
@@ -33,35 +37,41 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupWindow
 import android.widget.ScrollView
-import android.widget.SeekBar
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import org.json.JSONArray
 import java.io.File
+import java.text.BreakIterator
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
- * Offline Persian & English keyboard + voice-typing InputMethodService
- * powered by TelegramMessenger/TinyASR (GPL-3.0-or-later).
- *
- * UI redesign matching Gboard_Keyboard_Fa_En.html: full FA/EN text typing,
- * numbers, symbols, emoji picker, word suggestions, shift/caps, long-press
- * alt characters, backspace repeat, drag height handle, and 9 light/dark themes.
- * All existing offline TinyASR voice-typing logic is kept intact.
+ * Minimal offline Persian & English keyboard + voice-typing InputMethodService
+ * powered by TelegramMessenger/TinyASR (GPL-3.0-or-later) and FrequencyWords (CC BY-SA 4.0).
  */
 class TinyAsrImeService : InputMethodService() {
 
     private lateinit var modelManager: ModelManager
     private lateinit var glossaryStore: GlossaryStore
     private lateinit var kbPrefs: KeyboardPrefs
+    private lateinit var suggestionEngine: SuggestionEngine
+    private var clipboardManager: ClipboardManager? = null
+    private val clipChangedListener = ClipboardManager.OnPrimaryClipChangedListener {
+        captureCurrentClip()
+        if (kbPanel == KbPanel.CLIPBOARD) {
+            mainHandler.post { rebuildKeyboardPanel() }
+        }
+    }
+
     private val audioRecorder = AudioRecorder()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val asrExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "TinyAsr-Inference").apply {
-            priority = Thread.MAX_PRIORITY
-        }
+        Thread(runnable, "TinyAsr-Inference").apply { priority = Thread.MAX_PRIORITY }
     }
 
     // Native handles (accessed ONLY on asrExecutor)
@@ -77,8 +87,9 @@ class TinyAsrImeService : InputMethodService() {
     private var lidCount = 0
     private var lidNextCheck = 0
 
-    /** One tap-to-stop recording. Results are delivered only to the editor it was started in. */
-    private class Dictation(val editorGeneration: Int, val fallbackLang: String)
+    private class Dictation(val editorGeneration: Int, val fallbackLang: String) {
+        val cancelled = AtomicBoolean(false)
+    }
 
     // Recording & voice state (main thread)
     private var activeDictation: Dictation? = null
@@ -86,50 +97,69 @@ class TinyAsrImeService : InputMethodService() {
     private var editorGeneration = 0
     private var hasComposingText = false
     private var currentMode: VoiceMode = VoiceMode.FA
-    private var activeLangCode: String = "fa"
     private var voiceStatusText: String = ""
     private var voiceStatusIsError: Boolean = false
     private var voiceStatusIsTransient: Boolean = false
-
-    // The dictation that owns the open native session (asrExecutor)
     private var engineDictation: Dictation? = null
 
-    // Keyboard UI state (main thread)
-    private enum class KbPanel { LETTERS, SYMBOLS, EMOJI }
+    // Keyboard state
+    private enum class KbPanel { LETTERS, SYMBOLS, EMOJI, NUMERIC, CLIPBOARD }
     private enum class ShiftState { OFF, ON, CAPS }
 
     private var typingLang: String = "fa"
     private var kbPanel: KbPanel = KbPanel.LETTERS
     private var shiftState: ShiftState = ShiftState.OFF
     private var emojiCategoryIndex: Int = 0
-    private var themePickerOpen: Boolean = false
     private var lastShiftTapMs: Long = 0L
 
-    // Repeat backspace & long-press alt bubble
+    // Field attributes
+    private var isNumericField = false
+    private var isPasswordField = false
+    private var isIncognitoField = false
+    private var isEmailOrUriField = false
+    private var enterImeAction = EditorInfo.IME_ACTION_NONE
+    private var isMultiLineField = true
+
+    // Cached letter & shift views for in-place Shift updates (no full rebuild)
+    private data class LetterKeyBinding(val spec: KeySpec, val label: TextView, val isFa: Boolean)
+    private val letterKeyBindings = mutableListOf<LetterKeyBinding>()
+    private var shiftKeyIcon: ImageButton? = null
+
+    // Multi-touch safe pending alt-key commit (flushed on next key down)
+    private var pendingDownCommit: (() -> Unit)? = null
+
+    // Repeat backspace & long-press popup
     private var bsRepeatRunnable: Runnable? = null
     private var bsRepeatActive = false
     private var altPopup: PopupWindow? = null
     private var altDismissRunnable: Runnable? = null
     private var micPulseAnimator: ObjectAnimator? = null
+    private var statusClearRunnable: Runnable? = null
 
     // Root views
     private var rootFrame: FrameLayout? = null
     private var kbContainer: LinearLayout? = null
-    private var statusBanner: LinearLayout? = null
-    private var statusText: TextView? = null
-    private var waveformView: WaveformView? = null
-    private var suggestionContainer: LinearLayout? = null
+    private var topBarView: LinearLayout? = null
+    private var toolbarActionsRow: LinearLayout? = null
+    private var suggestionRow: LinearLayout? = null
     private val suggestionButtons = mutableListOf<TextView>()
-    private var btnEmojiToggle: ImageButton? = null
+    private var recordingStrip: LinearLayout? = null
+    private var clipboardPreviewRow: LinearLayout? = null
+    private var clipboardPreviewText: TextView? = null
+    private var pendingClipboardValue: String? = null
+    private var statusBanner: LinearLayout? = null
+    private var statusBannerText: TextView? = null
+    private var recordingStatusText: TextView? = null
+    private var waveformView: WaveformView? = null
     private var btnMic: ImageButton? = null
-    private var btnPalette: ImageButton? = null
+    private var micModeBadge: TextView? = null
+    private var btnEmojiToggle: ImageButton? = null
     private var panelContainer: FrameLayout? = null
-    private var themeOverlay: FrameLayout? = null
-    private var dragHandleBar: View? = null
-    private var topBarView: View? = null
 
-    // Current theme palette cache
-    private var colors: ThemeColors = KeyboardData.presets.first().light
+    private var colors: ThemeColors = KeyboardData.lightTheme
+    private var lastBottomInsetPx: Int = 0
+    private var currentSuggestionsPrefix: String = ""
+    private var currentBigramPrevWord: String = ""
 
     // =========================================================================
     // Lifecycle
@@ -140,11 +170,20 @@ class TinyAsrImeService : InputMethodService() {
         modelManager = ModelManager(this)
         glossaryStore = GlossaryStore(this)
         kbPrefs = KeyboardPrefs(this)
+        suggestionEngine = SuggestionEngine(this)
+        suggestionEngine.preloadAsync()
+        clipboardManager = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        try {
+            clipboardManager?.addPrimaryClipChangedListener(clipChangedListener)
+        } catch (_: Exception) {
+        }
+        captureCurrentClip()
         currentMode = modelManager.getActiveMode()
-        activeLangCode = modelManager.getBilingualLang()
         typingLang = kbPrefs.typingLang
         colors = kbPrefs.resolveThemeColors()
     }
+
+    override fun onEvaluateFullscreenMode(): Boolean = false
 
     override fun onCreateInputView(): View {
         val frame = FrameLayout(this).apply {
@@ -152,7 +191,6 @@ class TinyAsrImeService : InputMethodService() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
-            setBackgroundColor(Color.TRANSPARENT)
             isSoundEffectsEnabled = false
         }
         rootFrame = frame
@@ -162,10 +200,10 @@ class TinyAsrImeService : InputMethodService() {
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             clipChildren = false
             clipToPadding = false
-            setPadding(dp(2), 0, dp(2), dp(6))
+            setPadding(dp(2), 0, dp(2), dp(6) + lastBottomInsetPx)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(kbPrefs.heightDp)
+                resolveKeyboardHeightPx()
             ).apply {
                 gravity = Gravity.BOTTOM
             }
@@ -173,26 +211,34 @@ class TinyAsrImeService : InputMethodService() {
         kbContainer = container
         frame.addView(container)
 
-        // (No drag handle: matches reference design; height in theme picker)
+        ViewCompat.setOnApplyWindowInsetsListener(frame) { _, insets ->
+            val navBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+            lastBottomInsetPx = navBottom
+            kbContainer?.setPadding(dp(2), 0, dp(2), dp(6) + navBottom)
+            kbContainer?.layoutParams = kbContainer?.layoutParams?.apply {
+                height = resolveKeyboardHeightPx() + navBottom
+            }
+            insets
+        }
 
-        // 2. Toolbar (mic / settings / clipboard / emoji / grid)
+        // 1. Unified minimal top bar (Mic always fixed on left)
         val topBar = buildTopBar()
         topBarView = topBar
         container.addView(topBar)
 
-        // 3. Optional voice status strip (hidden when idle & ready)
+        // 2. Optional error/warning banner (hidden during normal typing)
         val banner = buildStatusBanner()
         statusBanner = banner
         container.addView(banner)
 
-        // 4. Main keyboard panel container (letters / symbols / emoji)
+        // 3. Main keyboard panel container
         val panel = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
                 1f
             ).apply {
-                topMargin = dp(4)
+                topMargin = dp(2)
             }
             clipChildren = false
             clipToPadding = false
@@ -200,31 +246,16 @@ class TinyAsrImeService : InputMethodService() {
         panelContainer = panel
         container.addView(panel)
 
-        // 5. Theme picker overlay (shown on palette button tap)
-        val overlay = FrameLayout(this).apply {
-            visibility = View.GONE
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-            setBackgroundColor(Color.argb(115, 0, 0, 0))
-            setOnClickListener {
-                themePickerOpen = false
-                overlayVisibility()
-            }
-        }
-        themeOverlay = overlay
-        frame.addView(overlay)
-
         applyThemeToChrome()
         rebuildKeyboardPanel()
-        updateSuggestions()
+        refreshTopBarMode()
         refreshUiState()
         return frame
     }
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
+        inspectEditorInfo(attribute)
         if (restarting) hasComposingText = false else onEditorChanged()
     }
 
@@ -233,53 +264,43 @@ class TinyAsrImeService : InputMethodService() {
         super.onFinishInput()
     }
 
-    private fun onEditorChanged() {
-        if (isRecording) stopRecording()
-        stopBackspaceRepeat()
-        dismissAltPopup()
-        editorGeneration++
-        hasComposingText = false
-        if (shiftState == ShiftState.ON) {
-            shiftState = ShiftState.OFF
-            if (kbPanel == KbPanel.LETTERS) rebuildKeyboardPanel()
-        }
-        updateSuggestions()
-    }
-
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        inspectEditorInfo(info)
         currentMode = modelManager.getActiveMode()
-        activeLangCode = if (currentMode == VoiceMode.FA) "fa" else modelManager.getBilingualLang()
-        typingLang = kbPrefs.typingLang
+        typingLang = if (isPasswordField || isEmailOrUriField) "en" else kbPrefs.typingLang
+        kbPanel = if (isNumericField) KbPanel.NUMERIC else KbPanel.LETTERS
         colors = kbPrefs.resolveThemeColors()
         glossaryStore.invalidateCache()
-        themePickerOpen = false
-        overlayVisibility()
-        applyKeyboardHeight(kbPrefs.heightDp)
+        pendingClipboardValue = null
+
+        applyKeyboardHeight()
         applyThemeToChrome()
         rebuildKeyboardPanel()
         updateSuggestions()
+        refreshTopBarMode()
         refreshUiState()
+        captureCurrentClip()
         syncModelsInBackground()
     }
 
-    private fun syncModelsInBackground() {
-        asrExecutor.execute {
-            if (modelManager.syncFromExternalDropDir() > 0) {
-                mainHandler.post { refreshUiState() }
-            }
-        }
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        colors = kbPrefs.resolveThemeColors()
+        applyKeyboardHeight()
+        applyThemeToChrome()
+        rebuildKeyboardPanel()
+        refreshTopBarMode()
+        refreshUiState()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        flushPendingDownCommit()
         stopBackspaceRepeat()
         dismissAltPopup()
         stopMicPulse()
-        if (isRecording) {
-            stopRecording()
-        }
-        themePickerOpen = false
-        overlayVisibility()
+        pendingClipboardValue = null
+        if (isRecording) stopRecording()
         super.onFinishInputView(finishingInput)
     }
 
@@ -292,16 +313,23 @@ class TinyAsrImeService : InputMethodService() {
         candidatesEnd: Int
     ) {
         super.onUpdateSelection(oldSelStart, oldSelEnd, newSelStart, newSelEnd, candidatesStart, candidatesEnd)
-        if (!isRecording && kbPanel != KbPanel.EMOJI) {
+        if (!isRecording && kbPanel == KbPanel.LETTERS && !isPasswordField && !isNumericField) {
             updateSuggestions()
         }
     }
 
     override fun onDestroy() {
+        flushPendingDownCommit()
         stopBackspaceRepeat()
         dismissAltPopup()
         stopMicPulse()
+        cancelStatusAutoClear()
         stopRecording()
+        try {
+            clipboardManager?.removePrimaryClipChangedListener(clipChangedListener)
+        } catch (_: Exception) {
+        }
+        suggestionEngine.shutdown()
         asrExecutor.execute {
             freeSessionInternal()
             freeModelInternal()
@@ -311,161 +339,338 @@ class TinyAsrImeService : InputMethodService() {
         super.onDestroy()
     }
 
-    // =========================================================================
-    // UI Builders (Gboard_Keyboard_Fa_En.html design)
-    // =========================================================================
+    private fun inspectEditorInfo(info: EditorInfo?) {
+        val inputType = info?.inputType ?: 0
+        val typeClass = inputType and InputType.TYPE_MASK_CLASS
+        val variation = inputType and InputType.TYPE_MASK_VARIATION
+        val imeOptions = info?.imeOptions ?: 0
 
-    private fun buildHandleBar(): View {
-        val wrapper = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(20)
+        isNumericField = typeClass == InputType.TYPE_CLASS_NUMBER ||
+            typeClass == InputType.TYPE_CLASS_PHONE ||
+            typeClass == InputType.TYPE_CLASS_DATETIME
+
+        isPasswordField = (typeClass == InputType.TYPE_CLASS_TEXT && (
+            variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+            )) || (typeClass == InputType.TYPE_CLASS_NUMBER && variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD)
+
+        isEmailOrUriField = typeClass == InputType.TYPE_CLASS_TEXT && (
+            variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
+                variation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS ||
+                variation == InputType.TYPE_TEXT_VARIATION_URI
             )
-        }
-        val pill = View(this).apply {
-            layoutParams = FrameLayout.LayoutParams(dp(56), dp(5)).apply {
-                gravity = Gravity.CENTER
-            }
-        }
-        dragHandleBar = pill
-        wrapper.addView(pill)
 
-        var startRawY = 0f
-        var startHeightPx = 0
-        wrapper.setOnTouchListener { _, event ->
-            when (event.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    startRawY = event.rawY
-                    startHeightPx = kbContainer?.layoutParams?.height ?: dp(kbPrefs.heightDp)
-                    true
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    val deltaY = startRawY - event.rawY
-                    val targetPx = (startHeightPx + deltaY)
-                        .roundToInt()
-                        .coerceIn(dp(KeyboardPrefs.MIN_HEIGHT_DP), dp(KeyboardPrefs.MAX_HEIGHT_DP))
-                    kbContainer?.layoutParams = kbContainer?.layoutParams?.apply {
-                        height = targetPx
-                    }
-                    true
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    val currentPx = kbContainer?.layoutParams?.height ?: dp(kbPrefs.heightDp)
-                    val newDp = (currentPx / resources.displayMetrics.density)
-                        .roundToInt()
-                        .coerceIn(KeyboardPrefs.MIN_HEIGHT_DP, KeyboardPrefs.MAX_HEIGHT_DP)
-                    kbPrefs.heightDp = newDp
-                    true
-                }
-                else -> false
-            }
-        }
-        return wrapper
+        isIncognitoField = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            (imeOptions and EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) != 0
+
+        isMultiLineField = (inputType and InputType.TYPE_TEXT_FLAG_MULTI_LINE) != 0
+        enterImeAction = imeOptions and EditorInfo.IME_MASK_ACTION
     }
 
-    private fun buildTopBar(): View {
-        val isFa = typingLang == "fa"
+    private fun onEditorChanged() {
+        flushPendingDownCommit()
+        if (isRecording) stopRecording()
+        stopBackspaceRepeat()
+        dismissAltPopup()
+        editorGeneration++
+        hasComposingText = false
+        pendingClipboardValue = null
+        if (shiftState == ShiftState.ON) {
+            shiftState = ShiftState.OFF
+            updateShiftVisualsInPlace()
+        }
+        updateSuggestions()
+    }
+
+    private fun syncModelsInBackground() {
+        asrExecutor.execute {
+            if (modelManager.syncFromExternalDropDir() > 0) {
+                mainHandler.post { refreshUiState() }
+            }
+        }
+    }
+
+    private fun resolveKeyboardHeightPx(): Int {
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        return if (isLandscape) {
+            val screenH = resources.displayMetrics.heightPixels
+            val capped = (screenH * 0.46f).roundToInt().coerceIn(dp(156), dp(200))
+            capped
+        } else {
+            dp(kbPrefs.heightDp)
+        }
+    }
+
+    private fun applyKeyboardHeight() {
+        kbContainer?.layoutParams = kbContainer?.layoutParams?.apply {
+            height = resolveKeyboardHeightPx() + lastBottomInsetPx
+        }
+    }
+
+    // =========================================================================
+    // Top Bar: Mic ALWAYS fixed on left | Tools OR Suggestions OR Recording OR Clipboard Preview
+    // =========================================================================
+
+    private fun buildTopBar(): LinearLayout {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            // FA: mic on the left, grid on the right. EN: mirrored (reference screenshots).
-            layoutDirection = if (isFa) View.LAYOUT_DIRECTION_LTR else View.LAYOUT_DIRECTION_RTL
+            layoutDirection = View.LAYOUT_DIRECTION_LTR // NEVER mirror on language switch
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(52)
+                dp(46)
             )
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            background = GradientDrawable().apply { setColor(Color.parseColor("#2b2b2b")) }
+            setPadding(dp(8), dp(4), dp(8), dp(4))
             isSoundEffectsEnabled = false
         }
 
+        // Fixed Mic button with tiny mode badge (FA / EN+FA)
+        val micWrap = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(38)).apply {
+                marginEnd = dp(6)
+            }
+            clipChildren = false
+            clipToPadding = false
+        }
+        val micBtn = ImageButton(this).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(38), dp(38)).apply {
+                gravity = Gravity.CENTER
+            }
+            setImageResource(R.drawable.ic_mic)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            contentDescription = getString(R.string.cd_mic)
+            isSoundEffectsEnabled = false
+            setOnClickListener { toggleRecording() }
+            setOnLongClickListener {
+                switchMode(if (currentMode == VoiceMode.FA) VoiceMode.EN_FA else VoiceMode.FA)
+                true
+            }
+        }
+        val badge = TextView(this).apply {
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f)
+            setTypeface(null, Typeface.BOLD)
+            setPadding(dp(3), dp(0), dp(3), dp(0))
+            includeFontPadding = false
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                gravity = Gravity.BOTTOM or Gravity.END
+            }
+        }
+        btnMic = micBtn
+        micModeBadge = badge
+        micWrap.addView(micBtn)
+        micWrap.addView(badge)
+        row.addView(micWrap)
+
+        val centerFrame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        }
+
+        // Mode A: Idle tools [📋] [😀] [⚙]
+        val tools = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
         fun spacer() = View(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         }
-
-        // Mic in a gray circle (voice typing)
-        val micBtn = createCircleIconButton(R.drawable.ic_mic, getString(R.string.cd_mic)) {
-            toggleRecording()
-        }
-        micBtn.setOnLongClickListener {
-            switchMode(if (currentMode == VoiceMode.FA) VoiceMode.EN_FA else VoiceMode.FA)
-            true
-        }
-        btnMic = micBtn
-        row.addView(micBtn)
-        row.addView(spacer())
-
-        // Settings
-        row.addView(createToolbarIconButton(R.drawable.ic_settings, getString(R.string.cd_settings)) {
-            openSettings()
+        tools.addView(spacer())
+        tools.addView(createToolbarIconButton(R.drawable.ic_clipboard, getString(R.string.cd_clipboard)) {
+            if (isRecording) return@createToolbarIconButton
+            captureCurrentClip()
+            kbPanel = if (kbPanel == KbPanel.CLIPBOARD) {
+                if (isNumericField) KbPanel.NUMERIC else KbPanel.LETTERS
+            } else KbPanel.CLIPBOARD
+            rebuildKeyboardPanel()
+            applyThemeToChrome()
+            refreshTopBarMode()
         })
-        row.addView(spacer())
-
-        // Clipboard (paste)
-        row.addView(createToolbarIconButton(R.drawable.ic_clipboard, getString(R.string.cd_clipboard)) {
-            pasteFromClipboard()
-        })
-        row.addView(spacer())
-
-        // Emoji
+        tools.addView(spacer())
         val emojiBtn = createToolbarIconButton(R.drawable.ic_emoji, getString(R.string.cd_emoji)) {
-            kbPanel = if (kbPanel == KbPanel.EMOJI) KbPanel.LETTERS else KbPanel.EMOJI
+            if (isRecording) return@createToolbarIconButton
+            kbPanel = if (kbPanel == KbPanel.EMOJI) {
+                if (isNumericField) KbPanel.NUMERIC else KbPanel.LETTERS
+            } else KbPanel.EMOJI
             rebuildKeyboardPanel()
             applyThemeToChrome()
         }
         btnEmojiToggle = emojiBtn
-        row.addView(emojiBtn)
-        row.addView(spacer())
+        tools.addView(emojiBtn)
+        tools.addView(spacer())
+        tools.addView(createToolbarIconButton(R.drawable.ic_settings, getString(R.string.cd_settings)) {
+            openSettings()
+        })
+        tools.addView(spacer())
+        toolbarActionsRow = tools
+        centerFrame.addView(tools)
 
-        // Grid menu (theme picker)
-        val gridBtn = createToolbarIconButton(R.drawable.ic_grid, getString(R.string.cd_palette)) {
-            themePickerOpen = !themePickerOpen
-            if (themePickerOpen) buildThemePickerContent()
-            overlayVisibility()
+        // Mode B: Suggestion Strip [ پیشنهاد ۲ | پیشنهاد ۱ | پیشنهاد ۳ ]
+        val sugRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
         }
-        btnPalette = gridBtn
-        row.addView(gridBtn)
+        suggestionButtons.clear()
+        for (i in 0 until 3) {
+            if (i > 0) {
+                val sep = View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(1), dp(18))
+                    tag = "sug_divider"
+                }
+                sugRow.addView(sep)
+            }
+            val tv = TextView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+                gravity = Gravity.CENTER
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(6), 0, dp(6), 0)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (i == 1) 15f else 14f)
+                setTypeface(null, if (i == 1) Typeface.BOLD else Typeface.NORMAL)
+                isSoundEffectsEnabled = false
+                setOnClickListener {
+                    if (isRecording) return@setOnClickListener
+                    val word = text?.toString().orEmpty()
+                    if (word.isNotEmpty()) applySuggestion(word)
+                }
+            }
+            suggestionButtons.add(tv)
+            sugRow.addView(tv)
+        }
+        suggestionRow = sugRow
+        centerFrame.addView(sugRow)
 
+        // Mode C: Recording strip [ status text + waveform ]
+        val recRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(6), 0, dp(4), 0)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        val recTv = TextView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+        }
+        val wf = WaveformView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(96), dp(24)).apply {
+                marginStart = dp(8)
+            }
+        }
+        recordingStatusText = recTv
+        waveformView = wf
+        recRow.addView(recTv)
+        recRow.addView(wf)
+        recordingStrip = recRow
+        centerFrame.addView(recRow)
+
+        // Mode D: Clipboard preview strip
+        val clipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setPadding(dp(6), 0, dp(2), 0)
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        val clipTv = TextView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setPadding(dp(8), 0, dp(8), 0)
+            isSoundEffectsEnabled = false
+            setOnClickListener {
+                if (isRecording) return@setOnClickListener
+                pendingClipboardValue?.let { commitTypedText(it) }
+                pendingClipboardValue = null
+                refreshTopBarMode()
+            }
+        }
+        val clipClose = createToolbarIconButton(R.drawable.ic_close, getString(R.string.btn_close)) {
+            pendingClipboardValue = null
+            refreshTopBarMode()
+        }
+        clipboardPreviewText = clipTv
+        clipRow.addView(clipTv)
+        clipRow.addView(clipClose)
+        clipboardPreviewRow = clipRow
+        centerFrame.addView(clipRow)
+
+        row.addView(centerFrame)
         return row
     }
 
     private fun createToolbarIconButton(iconRes: Int, cd: String, onClick: (View) -> Unit): ImageButton {
         return ImageButton(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            layoutParams = LinearLayout.LayoutParams(dp(40), dp(38))
             setImageResource(iconRes)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(9), dp(9), dp(9), dp(9))
+            setPadding(dp(9), dp(8), dp(9), dp(8))
             contentDescription = cd
             background = makeKeyDrawable(Color.TRANSPARENT, dp(999).toFloat(), isTransparentBase = true)
-            imageTintList = ColorStateList.valueOf(Color.parseColor("#c8c8c8"))
+            imageTintList = ColorStateList.valueOf(colors.specialInk)
             isSoundEffectsEnabled = false
             setOnClickListener(onClick)
         }
     }
 
-    private fun pasteFromClipboard() {
+    private fun showClipboardPreview() {
+        if (isRecording) return
         try {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
             val clip: ClipData? = cm.primaryClip
             if (clip != null && clip.itemCount > 0) {
-                val text = clip.getItemAt(0).coerceToText(this)?.toString()
-                if (!text.isNullOrEmpty()) commitTypedText(text)
+                val text = clip.getItemAt(0).coerceToText(this)?.toString()?.trim()
+                if (!text.isNullOrEmpty()) {
+                    pendingClipboardValue = text
+                    val snippet = text.replace('\n', ' ').take(40)
+                    clipboardPreviewText?.text = getString(R.string.label_paste_preview, snippet)
+                    refreshTopBarMode()
+                }
             }
         } catch (_: Exception) {
         }
     }
 
-    private fun createCircleIconButton(iconRes: Int, cd: String, onClick: (View) -> Unit): ImageButton {
-        return ImageButton(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
-            setImageResource(iconRes)
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(9), dp(9), dp(9), dp(9))
-            contentDescription = cd
-            background = makeKeyDrawable(Color.parseColor("#5a5a5a"), dp(999).toFloat())
-            imageTintList = ColorStateList.valueOf(Color.WHITE)
-            isSoundEffectsEnabled = false
-            setOnClickListener(onClick)
+
+    private fun captureCurrentClip() {
+        try {
+            val cm = clipboardManager ?: (getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager) ?: return
+            val clip: ClipData? = cm.primaryClip ?: return
+            if (clip.itemCount <= 0) return
+            // Respect Android 13+ sensitive clip flag (passwords/OTPs)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val extras = clip.description?.extras
+                if (extras?.getBoolean(ClipDescription.EXTRA_IS_SENSITIVE, false) == true) return
+            }
+            val text = clip.getItemAt(0)?.coerceToText(this)?.toString() ?: return
+            if (text.isNotBlank()) {
+                kbPrefs.addClipboardItem(text)
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -476,13 +681,13 @@ class TinyAsrImeService : InputMethodService() {
             visibility = View.GONE
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(30)
+                dp(28)
             ).apply {
-                topMargin = dp(4)
-                marginStart = dp(4)
-                marginEnd = dp(4)
+                topMargin = dp(2)
+                marginStart = dp(6)
+                marginEnd = dp(6)
             }
-            setPadding(dp(12), 0, dp(10), 0)
+            setPadding(dp(10), 0, dp(10), 0)
             setOnClickListener {
                 if (!isRecording && (!hasAudioPermission() || !modelManager.getStatus().vadReady ||
                         modelManager.resolveAsrModel(currentMode) == null)
@@ -491,62 +696,112 @@ class TinyAsrImeService : InputMethodService() {
                 }
             }
         }
-
         val tv = TextView(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTypeface(null, Typeface.BOLD)
-            gravity = Gravity.CENTER_VERTICAL
+            gravity = Gravity.CENTER
         }
-        statusText = tv
+        statusBannerText = tv
         banner.addView(tv)
-
-        val wf = WaveformView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(72), dp(22)).apply {
-                marginStart = dp(8)
-            }
-            visibility = View.GONE
-        }
-        waveformView = wf
-        banner.addView(wf)
-
         return banner
     }
 
+    private fun refreshTopBarMode() {
+        val showRec = isRecording
+        val showClip = !showRec && pendingClipboardValue != null
+        val showSug = !showRec && !showClip &&
+            !isPasswordField && !isNumericField && !isEmailOrUriField &&
+            kbPanel == KbPanel.LETTERS &&
+            (currentSuggestionsPrefix.isNotEmpty() || currentBigramPrevWord.isNotEmpty()) &&
+            suggestionButtons.any { it.text?.isNotEmpty() == true }
+
+        recordingStrip?.visibility = if (showRec) View.VISIBLE else View.GONE
+        clipboardPreviewRow?.visibility = if (showClip) View.VISIBLE else View.GONE
+        suggestionRow?.visibility = if (showSug) View.VISIBLE else View.GONE
+        toolbarActionsRow?.visibility = if (!showRec && !showClip && !showSug) View.VISIBLE else View.GONE
+    }
+
     private fun applyThemeToChrome() {
-        kbContainer?.background = GradientDrawable().apply { setColor(this@TinyAsrImeService.colors.bg) }
-        btnEmojiToggle?.apply {
-            setImageResource(if (kbPanel == KbPanel.EMOJI) R.drawable.ic_keyboard else R.drawable.ic_emoji)
-            background = makeKeyDrawable(Color.TRANSPARENT, dp(999).toFloat(), isTransparentBase = true)
-            imageTintList = ColorStateList.valueOf(Color.parseColor("#c8c8c8"))
+        val c = colors
+        kbContainer?.setBackgroundColor(c.bg)
+        topBarView?.setBackgroundColor(c.bar)
+
+        // Update toolbar buttons
+        toolbarActionsRow?.let { row ->
+            for (i in 0 until row.childCount) {
+                val child = row.getChildAt(i)
+                if (child is ImageButton) {
+                    child.background = makeKeyDrawable(Color.TRANSPARENT, dp(999).toFloat(), isTransparentBase = true)
+                    child.imageTintList = ColorStateList.valueOf(c.specialInk)
+                }
+            }
         }
-        btnPalette?.apply {
-            background = makeKeyDrawable(Color.TRANSPARENT, dp(999).toFloat(), isTransparentBase = true)
-            imageTintList = ColorStateList.valueOf(Color.parseColor("#c8c8c8"))
+        btnEmojiToggle?.setImageResource(if (kbPanel == KbPanel.EMOJI) R.drawable.ic_keyboard else R.drawable.ic_emoji)
+
+        // Suggestion strip colors
+        suggestionRow?.let { row ->
+            for (i in 0 until row.childCount) {
+                val child = row.getChildAt(i)
+                if (child.tag == "sug_divider") {
+                    child.setBackgroundColor(c.divider)
+                } else if (child is TextView) {
+                    child.setTextColor(c.keyInk)
+                    child.background = makeKeyDrawable(Color.TRANSPARENT, dp(8).toFloat(), isTransparentBase = true)
+                }
+            }
         }
+
+        // Clipboard preview colors
+        clipboardPreviewText?.setTextColor(c.accent)
+        clipboardPreviewText?.background = makeKeyDrawable(Color.TRANSPARENT, dp(8).toFloat(), isTransparentBase = true)
+        clipboardPreviewRow?.let { row ->
+            for (i in 0 until row.childCount) {
+                val child = row.getChildAt(i)
+                if (child is ImageButton) {
+                    child.imageTintList = ColorStateList.valueOf(c.specialInk)
+                }
+            }
+        }
+
+        recordingStatusText?.setTextColor(c.danger)
+        waveformView?.setColors(c.danger, c.hintInk)
         updateMicVisual()
     }
 
     private fun updateMicVisual() {
         val mic = btnMic ?: return
-        val keyInk = KeyboardData.inkFor(colors.key)
+        val badge = micModeBadge ?: return
+        val c = colors
+
+        val effectiveMode = if (currentMode == VoiceMode.EN_FA && !modelManager.isReady(ModelKind.EN_FA) && modelManager.isReady(ModelKind.FA)) {
+            VoiceMode.FA
+        } else currentMode
+
+        badge.text = if (effectiveMode == VoiceMode.FA) "FA" else "EN+"
+        badge.background = GradientDrawable().apply {
+            setColor(if (isRecording) c.danger else c.accent)
+            cornerRadius = dp(6).toFloat()
+        }
+        badge.setTextColor(if (isRecording) Color.WHITE else c.accentInk)
+
         if (isRecording) {
-            mic.background = makeKeyDrawable(Color.parseColor("#ba1a1a"), dp(999).toFloat())
+            mic.background = makeKeyDrawable(c.danger, dp(999).toFloat())
             mic.imageTintList = ColorStateList.valueOf(Color.WHITE)
             startMicPulse()
         } else {
             stopMicPulse()
-            mic.background = makeKeyDrawable(Color.parseColor("#5a5a5a"), dp(999).toFloat())
-            mic.imageTintList = ColorStateList.valueOf(Color.WHITE)
+            mic.background = makeKeyDrawable(c.special, dp(999).toFloat())
+            mic.imageTintList = ColorStateList.valueOf(c.specialInk)
         }
     }
 
     private fun startMicPulse() {
         val mic = btnMic ?: return
         if (micPulseAnimator?.isRunning == true) return
-        micPulseAnimator = ObjectAnimator.ofFloat(mic, View.ALPHA, 1f, 0.72f).apply {
+        micPulseAnimator = ObjectAnimator.ofFloat(mic, View.ALPHA, 1f, 0.65f).apply {
             duration = 550
             repeatMode = ValueAnimator.REVERSE
             repeatCount = ValueAnimator.INFINITE
@@ -560,28 +815,29 @@ class TinyAsrImeService : InputMethodService() {
         btnMic?.alpha = 1f
     }
 
-    private fun applyKeyboardHeight(heightDp: Int) {
-        kbContainer?.layoutParams = kbContainer?.layoutParams?.apply {
-            height = dp(heightDp)
-        }
-    }
-
-    private fun overlayVisibility() {
-        themeOverlay?.visibility = if (themePickerOpen) View.VISIBLE else View.GONE
-    }
-
     // =========================================================================
-    // Keyboard Panel Rendering (Letters / Symbols / Emoji)
+    // Keyboard Panel Rendering
     // =========================================================================
 
     private fun rebuildKeyboardPanel() {
         val container = panelContainer ?: return
         container.removeAllViews()
-        when (kbPanel) {
-            KbPanel.LETTERS -> container.addView(buildLettersPanel())
-            KbPanel.SYMBOLS -> container.addView(buildSymbolsPanel())
-            KbPanel.EMOJI -> container.addView(buildEmojiPanel())
+        letterKeyBindings.clear()
+        shiftKeyIcon = null
+
+        val panelView = when (kbPanel) {
+            KbPanel.LETTERS -> buildLettersPanel()
+            KbPanel.SYMBOLS -> buildSymbolsPanel()
+            KbPanel.EMOJI -> buildEmojiPanel()
+            KbPanel.NUMERIC -> buildNumericPanel()
+            KbPanel.CLIPBOARD -> buildClipboardPanel()
         }
+        panelView.alpha = if (isRecording) 0.55f else 1f
+        container.addView(panelView)
+    }
+
+    private fun updateRecordingDimState() {
+        panelContainer?.getChildAt(0)?.alpha = if (isRecording) 0.55f else 1f
     }
 
     private fun buildLettersPanel(): View {
@@ -601,14 +857,14 @@ class TinyAsrImeService : InputMethodService() {
         val rows = if (isFa) KeyboardData.faLetters else KeyboardData.enLetters
         val keySizeSp = computeKeyFontSp()
 
-        // Numbers row (0.72 weight)
-        val numRow = createKeyRow(0.72f)
+        // Numbers row
+        val numRow = createKeyRow(0.76f)
         for (digit in numbers) {
             numRow.addView(createSimpleTextKey(digit, 1f, keySizeSp - 3f))
         }
         col.addView(numRow)
 
-        // Letter rows (1.0 weight)
+        // Letter rows
         rows.forEachIndexed { rowIdx, keys ->
             val r = createKeyRow(1f)
             if (rowIdx == 1 && !isFa) {
@@ -622,12 +878,11 @@ class TinyAsrImeService : InputMethodService() {
                 r.addView(createLetterKey(spec, isFa, keySizeSp))
             }
             if (rowIdx == 2) {
-                r.addView(createBackspaceKey(if (isFa) 1.15f else 1.4f))
+                r.addView(createBackspaceKey(if (isFa) 1.2f else 1.4f))
             }
             col.addView(r)
         }
 
-        // Bottom row (0.95 weight)
         col.addView(buildBottomRow(keySizeSp))
         return col
     }
@@ -647,24 +902,29 @@ class TinyAsrImeService : InputMethodService() {
         val keySizeSp = computeKeyFontSp()
 
         rows.forEachIndexed { rowIdx, symbols ->
-            val r = createKeyRow(1f)
-            if (rowIdx == 2) {
+            val r = createKeyRow(if (rowIdx == 0) 0.78f else 1f)
+            if (rowIdx == 3) {
                 r.addView(
                     createSpecialTextKey(
                         label = if (isFa) "الفبا" else "ABC",
-                        weight = 1.5f,
-                        textSizeSp = keySizeSp - 3f
+                        weight = 1.4f,
+                        textSizeSp = keySizeSp - 4f
                     ) {
                         kbPanel = KbPanel.LETTERS
                         rebuildKeyboardPanel()
+                        refreshTopBarMode()
                     }
                 )
             }
             for (sym in symbols) {
-                r.addView(createSimpleTextKey(sym, 1f, keySizeSp))
+                if (sym == KeyboardData.ZWNJ) {
+                    r.addView(createZwnjSymbolKey(1.2f, keySizeSp - 5f))
+                } else {
+                    r.addView(createSimpleTextKey(sym, 1f, keySizeSp - 1f))
+                }
             }
-            if (rowIdx == 2) {
-                r.addView(createBackspaceKey(1.5f))
+            if (rowIdx == 3) {
+                r.addView(createBackspaceKey(1.4f))
             }
             col.addView(r)
         }
@@ -673,11 +933,57 @@ class TinyAsrImeService : InputMethodService() {
         return col
     }
 
+    private fun buildNumericPanel(): View {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        val numRows = listOf(
+            listOf("1", "2", "3", "-"),
+            listOf("4", "5", "6", "+"),
+            listOf("7", "8", "9", ".")
+        )
+        numRows.forEach { items ->
+            val r = createKeyRow(1f)
+            items.forEachIndexed { idx, ch ->
+                if (idx == 3) {
+                    r.addView(createSpecialTextKey(ch, 0.9f, 20f) {
+                        if (!isRecording) commitTypedText(ch)
+                    })
+                } else {
+                    r.addView(createSimpleTextKey(ch, 1.1f, 22f))
+                }
+            }
+            col.addView(r)
+        }
+        val lastRow = createKeyRow(1f)
+        lastRow.addView(createSimpleTextKey("*", 1.1f, 20f))
+        lastRow.addView(createSimpleTextKey("0", 1.1f, 22f))
+        lastRow.addView(createSimpleTextKey("#", 1.1f, 20f))
+        lastRow.addView(createBackspaceKey(0.9f))
+        col.addView(lastRow)
+
+        val enterRow = createKeyRow(0.9f)
+        enterRow.addView(createSpecialTextKey("ABC", 1.2f, 15f) {
+            kbPanel = KbPanel.LETTERS
+            rebuildKeyboardPanel()
+            refreshTopBarMode()
+        })
+        enterRow.addView(createSpaceKey(2.0f, getString(R.string.key_space)))
+        enterRow.addView(createEnterKey(1.3f))
+        col.addView(enterRow)
+        return col
+    }
+
     private fun buildBottomRow(keySizeSp: Float): LinearLayout {
         val isFa = typingLang == "fa"
-        val row = createKeyRow(0.95f)
+        val row = createKeyRow(0.94f)
 
-        // Symbols / Alpha toggle: gray pill (?123 / ?۱۲۳)
+        // [?123]
         val symLabel = if (kbPanel == KbPanel.SYMBOLS) {
             if (isFa) "الفبا" else "ABC"
         } else {
@@ -687,89 +993,31 @@ class TinyAsrImeService : InputMethodService() {
             createSpecialTextKey(symLabel, 1.35f, keySizeSp - 4f) {
                 kbPanel = if (kbPanel == KbPanel.SYMBOLS) KbPanel.LETTERS else KbPanel.SYMBOLS
                 rebuildKeyboardPanel()
+                refreshTopBarMode()
             }
         )
 
-        // Emoji + comma key (tap: emoji panel, long-press: comma)
-        row.addView(createEmojiCommaKey(0.75f, isFa))
+        // [🌐] Language switch
+        row.addView(createGlobeKey(0.85f))
 
-        // Globe (language switch)
-        row.addView(createGlobeKey(0.85f, if (isFa) "EN" else "FA"))
-
-        // Space pill with language name
-        row.addView(createSpaceKey(3.4f, if (isFa) getString(R.string.label_space_fa) else getString(R.string.label_space_en)))
-
-        if (isFa) {
-            // Cursor move key (FA screenshot only)
-            row.addView(createCursorKey(0.85f))
+        // [،] / [,] Single-tap comma (or @ in email fields)
+        val commaChar = when {
+            isEmailOrUriField -> "@"
+            isFa -> "،"
+            else -> ","
         }
+        row.addView(createSimpleTextKey(commaChar, 0.78f, keySizeSp))
 
-        // Period
-        row.addView(createSimpleTextKey(".", 0.7f, keySizeSp))
+        // [ Space / نیم‌فاصله ] with cursor slide
+        val spaceLabel = if (isFa) "${getString(R.string.label_space_fa)} · نیم‌فاصله" else getString(R.string.label_space_en)
+        row.addView(createSpaceKey(3.45f, spaceLabel))
 
-        // Enter: dark-blue pill
+        // [.] Period (long-press quick punctuation ؟ / !)
+        row.addView(createPeriodKey(0.75f, keySizeSp, isFa))
+
+        // [⏎] Dynamic Enter/Send/Search/Done/Next
         row.addView(createEnterKey(1.35f))
-
         return row
-    }
-
-    private fun createEmojiCommaKey(weight: Float, isFa: Boolean): View {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            layoutParams = keyMarginParams(weight)
-            background = makeKeyDrawable(Color.TRANSPARENT, dp(14).toFloat(), isTransparentBase = true)
-            contentDescription = getString(R.string.cd_emoji)
-            isClickable = true
-            isSoundEffectsEnabled = false
-        }
-        box.addView(ImageView(this).apply {
-            setImageResource(R.drawable.ic_emoji)
-            imageTintList = ColorStateList.valueOf(Color.parseColor("#e8e8e8"))
-            layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
-        })
-        box.addView(TextView(this).apply {
-            text = if (isFa) "،" else ","
-            setTextColor(Color.parseColor("#e8e8e8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            includeFontPadding = false
-        })
-        box.setOnClickListener {
-            kbPanel = if (kbPanel == KbPanel.EMOJI) KbPanel.LETTERS else KbPanel.EMOJI
-            rebuildKeyboardPanel()
-            applyThemeToChrome()
-        }
-        box.setOnLongClickListener {
-            commitTypedText(if (isFa) "،" else ",")
-            true
-        }
-        return box
-    }
-
-    private fun createCursorKey(weight: Float): View {
-        return ImageButton(this).apply {
-            layoutParams = keyMarginParams(weight)
-            background = makeKeyDrawable(Color.TRANSPARENT, dp(14).toFloat(), isTransparentBase = true)
-            setImageResource(R.drawable.ic_cursor_move)
-            imageTintList = ColorStateList.valueOf(Color.parseColor("#e8e8e8"))
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(6), dp(10), dp(6), dp(10))
-            contentDescription = getString(R.string.cd_cursor)
-            isSoundEffectsEnabled = false
-            setOnTouchListener { v, event ->
-                if (event.actionMasked == MotionEvent.ACTION_UP) {
-                    val keyCode = if (event.x < v.width / 2f) {
-                        KeyEvent.KEYCODE_DPAD_LEFT
-                    } else {
-                        KeyEvent.KEYCODE_DPAD_RIGHT
-                    }
-                    currentInputConnection?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
-                    currentInputConnection?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
-                    v.performClick()
-                }
-                true
-            }
-        }
     }
 
     private fun buildEmojiPanel(): View {
@@ -781,25 +1029,30 @@ class TinyAsrImeService : InputMethodService() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
-
+        val c = colors
         val isFa = typingLang == "fa"
+        val recents = kbPrefs.getRecentEmojis()
+        val categories = buildList {
+            if (recents.isNotEmpty()) {
+                add(EmojiCategory("اخیر", "🕒", recents))
+            }
+            addAll(KeyboardData.emojiCategories)
+        }
+        val safeIdx = emojiCategoryIndex.coerceIn(0, categories.lastIndex)
 
-        // Category tabs
         val catRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(40)
-            ).apply {
-                bottomMargin = dp(4)
-            }
+                dp(36)
+            ).apply { bottomMargin = dp(4) }
         }
-        KeyboardData.emojiCategories.forEachIndexed { idx, cat ->
-            val selected = idx == emojiCategoryIndex
+        categories.forEachIndexed { idx, cat ->
+            val selected = idx == safeIdx
             val tab = TextView(this).apply {
                 text = cat.icon
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 20f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
                 gravity = Gravity.CENTER
                 contentDescription = cat.nameFa
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
@@ -807,12 +1060,11 @@ class TinyAsrImeService : InputMethodService() {
                     marginEnd = dp(2)
                 }
                 background = makeKeyDrawable(
-                    if (selected) colors.special else Color.TRANSPARENT,
+                    if (selected) c.special else Color.TRANSPARENT,
                     dp(999).toFloat(),
                     isTransparentBase = !selected
                 )
                 setOnClickListener {
-                    performKeyHaptic(this)
                     emojiCategoryIndex = idx
                     rebuildKeyboardPanel()
                 }
@@ -821,18 +1073,15 @@ class TinyAsrImeService : InputMethodService() {
         }
         col.addView(catRow)
 
-        // Scrollable 8-column emoji grid
         val scroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
                 1f
-            ).apply {
-                bottomMargin = dp(6)
-            }
+            ).apply { bottomMargin = dp(4) }
             background = GradientDrawable().apply {
-                setColor(KeyboardData.withAlpha(this@TinyAsrImeService.colors.key, 102)) // ~40%
-                cornerRadius = dp(16).toFloat()
+                setColor(c.key)
+                cornerRadius = dp(12).toFloat()
             }
             setPadding(dp(4), dp(4), dp(4), dp(4))
             isVerticalScrollBarEnabled = false
@@ -844,27 +1093,25 @@ class TinyAsrImeService : InputMethodService() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
         }
-        val items = KeyboardData.emojiCategories.getOrElse(emojiCategoryIndex) {
-            KeyboardData.emojiCategories.first()
-        }.items
         val cols = 8
-        items.chunked(cols).forEach { chunk ->
+        categories[safeIdx].items.chunked(cols).forEach { chunk ->
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
-                    dp(42)
+                    dp(38)
                 )
             }
             for (emoji in chunk) {
                 val cell = TextView(this).apply {
                     text = emoji
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
                     gravity = Gravity.CENTER
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
-                    background = makeKeyDrawable(Color.TRANSPARENT, dp(10).toFloat(), isTransparentBase = true)
+                    background = makeKeyDrawable(Color.TRANSPARENT, dp(8).toFloat(), isTransparentBase = true)
                     setOnClickListener {
-                        performKeyHaptic(this)
+                        if (isRecording) return@setOnClickListener
+                        kbPrefs.addRecentEmoji(emoji)
                         commitTypedText(emoji)
                     }
                 }
@@ -880,56 +1127,152 @@ class TinyAsrImeService : InputMethodService() {
         scroll.addView(gridCol)
         col.addView(scroll)
 
-        // Bottom row: Back to keyboard (2.0), Space (3.0), Backspace (1.4)
         val bottom = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(46)
+                dp(42)
             )
             setPadding(dp(2), 0, dp(2), 0)
         }
-        val backBtn = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 2.0f).apply {
-                marginEnd = dp(4)
-            }
-            background = makeKeyDrawable(colors.special, dp(14).toFloat())
-            val icon = ImageView(this@TinyAsrImeService).apply {
-                setImageResource(R.drawable.ic_keyboard)
-                imageTintList = ColorStateList.valueOf(KeyboardData.inkFor(colors.special))
-                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply {
-                    marginEnd = dp(6)
-                }
-            }
-            val label = TextView(this@TinyAsrImeService).apply {
-                text = getString(R.string.label_back_to_keyboard)
-                setTextColor(KeyboardData.inkFor(colors.special))
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTypeface(null, Typeface.BOLD)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            }
-            addView(icon)
-            addView(label)
-            setOnClickListener {
-                performKeyHaptic(this)
-                kbPanel = KbPanel.LETTERS
-                rebuildKeyboardPanel()
-                applyThemeToChrome()
-            }
+        val backBtn = createSpecialTextKey(getString(R.string.label_back_to_keyboard), 2.0f, 12f) {
+            kbPanel = if (isNumericField) KbPanel.NUMERIC else KbPanel.LETTERS
+            rebuildKeyboardPanel()
+            applyThemeToChrome()
+            refreshTopBarMode()
         }
         bottom.addView(backBtn)
         bottom.addView(createSpaceKey(3.0f, if (isFa) getString(R.string.label_space_fa) else getString(R.string.label_space_en)))
         bottom.addView(createBackspaceKey(1.4f))
         col.addView(bottom)
+        return col
+    }
 
+    private fun buildClipboardPanel(): View {
+        val c = colors
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setPadding(dp(6), dp(4), dp(6), dp(2))
+        }
+
+        val items = kbPrefs.getClipboardHistory()
+        if (items.isEmpty()) {
+            col.addView(TextView(this).apply {
+                text = getString(R.string.clipboard_empty)
+                setTextColor(c.hintInk)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f
+                )
+            })
+        } else {
+            val scroll = ScrollView(this).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    0,
+                    1f
+                ).apply { bottomMargin = dp(6) }
+                isVerticalScrollBarEnabled = false
+            }
+            val listCol = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            }
+
+            items.forEachIndexed { idx, rawText ->
+                val card = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply { bottomMargin = dp(5) }
+                    background = makeKeyDrawable(c.key, dp(10).toFloat())
+                    setPadding(dp(12), dp(8), dp(6), dp(8))
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        if (isRecording) return@setOnClickListener
+                        commitTypedText(rawText)
+                        kbPanel = if (isNumericField) KbPanel.NUMERIC else KbPanel.LETTERS
+                        rebuildKeyboardPanel()
+                        applyThemeToChrome()
+                        refreshTopBarMode()
+                    }
+                }
+
+                val preview = TextView(this).apply {
+                    text = rawText.replace('\n', ' ').trim()
+                    setTextColor(c.keyInk)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.END
+                    gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+
+                val deleteBtn = ImageButton(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(34), dp(34)).apply {
+                        marginStart = dp(4)
+                    }
+                    setImageResource(R.drawable.ic_close)
+                    imageTintList = ColorStateList.valueOf(c.hintInk)
+                    scaleType = ImageView.ScaleType.CENTER_INSIDE
+                    setPadding(dp(8), dp(8), dp(8), dp(8))
+                    background = makeKeyDrawable(Color.TRANSPARENT, dp(999).toFloat(), isTransparentBase = true)
+                    contentDescription = getString(R.string.btn_delete)
+                    setOnClickListener {
+                        kbPrefs.removeClipboardItem(idx)
+                        rebuildKeyboardPanel()
+                    }
+                }
+
+                card.addView(preview)
+                card.addView(deleteBtn)
+                listCol.addView(card)
+            }
+            scroll.addView(listCol)
+            col.addView(scroll)
+        }
+
+        // Bottom row: Back to keyboard | Clear all (if non-empty)
+        val bottom = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutDirection = View.LAYOUT_DIRECTION_RTL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                dp(42)
+            )
+        }
+        bottom.addView(createSpecialTextKey(getString(R.string.label_back_to_keyboard), 1.5f, 12.5f) {
+            kbPanel = if (isNumericField) KbPanel.NUMERIC else KbPanel.LETTERS
+            rebuildKeyboardPanel()
+            applyThemeToChrome()
+            refreshTopBarMode()
+        })
+        if (items.isNotEmpty()) {
+            bottom.addView(createSpecialTextKey(getString(R.string.clipboard_clear_all), 1f, 12f) {
+                kbPrefs.clearClipboardHistory()
+                rebuildKeyboardPanel()
+            })
+        }
+        col.addView(bottom)
         return col
     }
 
     // =========================================================================
-    // Key Factories
+    // Key Factories (Theme-aware, ACTION_DOWN ordering, TalkBack-friendly)
     // =========================================================================
 
     private fun createKeyRow(weight: Float): LinearLayout {
@@ -940,7 +1283,7 @@ class TinyAsrImeService : InputMethodService() {
                 0,
                 weight
             ).apply {
-                topMargin = dp(5)
+                topMargin = dp(4)
             }
             setPadding(dp(2), 0, dp(2), 0)
             clipChildren = false
@@ -956,28 +1299,40 @@ class TinyAsrImeService : InputMethodService() {
     }
 
     private fun createLetterKey(spec: KeySpec, isFa: Boolean, textSizeSp: Float): View {
-        val shiftedAlt = shiftState != ShiftState.OFF && spec.alt != null
-        val displayMain = when {
-            isFa -> if (shiftedAlt) spec.alt!! else spec.main
-            shiftState != ShiftState.OFF -> spec.main.uppercase()
-            else -> spec.main
-        }
-        val keyInk = Color.parseColor("#f2f2f2")
+        val c = colors
+        val displayMain = formatLetterLabel(spec, isFa)
 
         val cell = FrameLayout(this).apply {
             layoutParams = keyMarginParams(1f)
-            background = makeKeyDrawable(Color.TRANSPARENT, dp(14).toFloat(), isTransparentBase = true)
+            background = makeKeyDrawable(c.key, dp(8).toFloat())
             isSoundEffectsEnabled = false
             isClickable = true
-            isFocusable = false
+            isFocusable = true
             contentDescription = if (spec.alt != null) "$displayMain (${spec.alt})" else displayMain
+        }
+
+        // Subtle alt character hint in top-end corner
+        if (spec.alt != null) {
+            cell.addView(TextView(this).apply {
+                text = spec.alt
+                setTextColor(c.hintInk)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+                includeFontPadding = false
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.END
+                    topMargin = dp(2)
+                    marginEnd = dp(3)
+                }
+            })
         }
 
         val mainTv = TextView(this).apply {
             text = displayMain
-            setTextColor(keyInk)
+            setTextColor(c.keyInk)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
-            setTypeface(null, Typeface.NORMAL)
             gravity = Gravity.CENTER
             includeFontPadding = false
             layoutParams = FrameLayout.LayoutParams(
@@ -986,46 +1341,82 @@ class TinyAsrImeService : InputMethodService() {
             )
         }
         cell.addView(mainTv)
+        letterKeyBindings.add(LetterKeyBinding(spec, mainTv, isFa))
+
+        // TalkBack / accessibility click handler
+        cell.setOnClickListener {
+            if (isRecording) return@setOnClickListener
+            commitTypedText(formatLetterLabel(spec, isFa))
+            if (shiftState == ShiftState.ON) {
+                shiftState = ShiftState.OFF
+                updateShiftVisualsInPlace()
+            }
+        }
 
         var longPressed = false
+        var committedOnDown = false
         val longPressRunnable = Runnable {
             val alt = spec.alt ?: return@Runnable
+            if (isRecording) return@Runnable
             longPressed = true
-            performKeyHaptic(cell)
+            pendingDownCommit = null
             showAltPopup(cell, alt)
             commitTypedText(alt)
             if (shiftState == ShiftState.ON) {
                 shiftState = ShiftState.OFF
-                rebuildKeyboardPanel()
+                updateShiftVisualsInPlace()
             }
         }
 
         cell.setOnTouchListener { v, event ->
+            if (isTalkBackEnabled()) return@setOnTouchListener false
+            if (isRecording) return@setOnTouchListener true
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    // Flush any prior pending key so two-thumb rapid typing never swaps order
+                    flushPendingDownCommit()
                     v.isPressed = true
                     longPressed = false
-                    if (spec.alt != null) {
-                        mainHandler.postDelayed(longPressRunnable, 380L)
+                    committedOnDown = false
+
+                    val charToCommit = formatLetterLabel(spec, isFa)
+                    if (spec.alt == null) {
+                        commitTypedText(charToCommit)
+                        committedOnDown = true
+                        if (shiftState == ShiftState.ON) {
+                            shiftState = ShiftState.OFF
+                            updateShiftVisualsInPlace()
+                        }
+                    } else {
+                        val commitFn: () -> Unit = {
+                            if (!committedOnDown && !longPressed) {
+                                commitTypedText(charToCommit)
+                                committedOnDown = true
+                                if (shiftState == ShiftState.ON) {
+                                    shiftState = ShiftState.OFF
+                                    updateShiftVisualsInPlace()
+                                }
+                            }
+                        }
+                        pendingDownCommit = commitFn
+                        mainHandler.postDelayed(longPressRunnable, 360L)
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
                     v.isPressed = false
                     mainHandler.removeCallbacks(longPressRunnable)
-                    if (!longPressed) {
-                        performKeyHaptic(v)
-                        commitTypedText(displayMain)
-                        if (shiftState == ShiftState.ON) {
-                            shiftState = ShiftState.OFF
-                            rebuildKeyboardPanel()
-                        }
+                    if (!longPressed && !committedOnDown) {
+                        val fn = pendingDownCommit
+                        pendingDownCommit = null
+                        fn?.invoke()
                     }
                     true
                 }
                 MotionEvent.ACTION_CANCEL -> {
                     v.isPressed = false
                     mainHandler.removeCallbacks(longPressRunnable)
+                    pendingDownCommit = null
                     true
                 }
                 else -> false
@@ -1035,21 +1426,94 @@ class TinyAsrImeService : InputMethodService() {
         return cell
     }
 
+    private fun flushPendingDownCommit() {
+        val fn = pendingDownCommit
+        pendingDownCommit = null
+        fn?.invoke()
+    }
+
+    private fun formatLetterLabel(spec: KeySpec, isFa: Boolean): String = when {
+        isFa -> spec.main
+        shiftState != ShiftState.OFF -> spec.main.uppercase()
+        else -> spec.main
+    }
+
+    private fun updateShiftVisualsInPlace() {
+        for (binding in letterKeyBindings) {
+            binding.label.text = formatLetterLabel(binding.spec, binding.isFa)
+        }
+        shiftKeyIcon?.let { btn ->
+            val active = shiftState != ShiftState.OFF
+            btn.background = makeKeyDrawable(if (active) colors.accent else colors.special, dp(8).toFloat())
+            btn.imageTintList = ColorStateList.valueOf(if (active) colors.accentInk else colors.specialInk)
+            btn.setImageResource(if (shiftState == ShiftState.CAPS) R.drawable.ic_shift_filled else R.drawable.ic_shift)
+        }
+    }
+
     private fun createSimpleTextKey(label: String, weight: Float, textSizeSp: Float): View {
-        val keyInk = Color.parseColor("#f2f2f2")
+        val c = colors
         return TextView(this).apply {
             text = label
-            setTextColor(keyInk)
+            setTextColor(c.keyInk)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
             gravity = Gravity.CENTER
             includeFontPadding = false
             layoutParams = keyMarginParams(weight)
-            background = makeKeyDrawable(Color.TRANSPARENT, dp(14).toFloat(), isTransparentBase = true)
+            background = makeKeyDrawable(c.key, dp(8).toFloat())
             isSoundEffectsEnabled = false
             setOnClickListener {
+                if (isRecording) return@setOnClickListener
+                flushPendingDownCommit()
                 commitTypedText(label)
             }
         }
+    }
+
+    private fun createZwnjSymbolKey(weight: Float, textSizeSp: Float): View {
+        val c = colors
+        return TextView(this).apply {
+            text = "نیم‌فاصله"
+            setTextColor(c.specialInk)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            contentDescription = getString(R.string.cd_zwnj)
+            layoutParams = keyMarginParams(weight)
+            background = makeKeyDrawable(c.special, dp(8).toFloat())
+            isSoundEffectsEnabled = false
+            setOnClickListener {
+                if (isRecording) return@setOnClickListener
+                flushPendingDownCommit()
+                commitTypedText(KeyboardData.ZWNJ)
+            }
+        }
+    }
+
+    private fun createPeriodKey(weight: Float, textSizeSp: Float, isFa: Boolean): View {
+        val c = colors
+        val tv = TextView(this).apply {
+            text = "."
+            setTextColor(c.keyInk)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
+            gravity = Gravity.CENTER
+            includeFontPadding = false
+            layoutParams = keyMarginParams(weight)
+            background = makeKeyDrawable(c.key, dp(8).toFloat())
+            isSoundEffectsEnabled = false
+            setOnClickListener {
+                if (isRecording) return@setOnClickListener
+                flushPendingDownCommit()
+                commitTypedText(".")
+            }
+            setOnLongClickListener {
+                if (isRecording) return@setOnLongClickListener true
+                val alt = if (isFa) "؟" else "?"
+                showAltPopup(this, alt)
+                commitTypedText(alt)
+                true
+            }
+        }
+        return tv
     }
 
     private fun createSpecialTextKey(
@@ -1058,55 +1522,121 @@ class TinyAsrImeService : InputMethodService() {
         textSizeSp: Float,
         onClick: () -> Unit
     ): View {
+        val c = colors
         return TextView(this).apply {
             text = label
-            setTextColor(Color.parseColor("#f2f2f2"))
+            setTextColor(c.specialInk)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
-            setTypeface(null, Typeface.NORMAL)
             gravity = Gravity.CENTER
             includeFontPadding = false
             layoutParams = keyMarginParams(weight)
-            background = makeKeyDrawable(Color.parseColor("#7a7a7a"), dp(999).toFloat())
+            background = makeKeyDrawable(c.special, dp(8).toFloat())
             isSoundEffectsEnabled = false
             setOnClickListener {
-                performKeyHaptic(this)
+                flushPendingDownCommit()
                 onClick()
             }
         }
     }
 
     private fun createSpaceKey(weight: Float, label: String): View {
-        return TextView(this).apply {
+        val c = colors
+        val tv = TextView(this).apply {
             text = label
-            setTextColor(Color.parseColor("#f2f2f2"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-            setTypeface(null, Typeface.NORMAL)
+            setTextColor(c.hintInk)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             gravity = Gravity.CENTER
             contentDescription = getString(R.string.key_space)
             layoutParams = keyMarginParams(weight)
-            background = makeKeyDrawable(Color.parseColor("#7a7a7a"), dp(999).toFloat())
+            background = makeKeyDrawable(c.key, dp(8).toFloat())
             isSoundEffectsEnabled = false
-            setOnClickListener {
-                commitTypedText(" ")
+            isClickable = true
+            isFocusable = true
+        }
+
+        // TalkBack click support
+        tv.setOnClickListener {
+            if (isRecording) return@setOnClickListener
+            flushPendingDownCommit()
+            commitSpaceAndLearn()
+        }
+
+        var downX = 0f
+        var draggingCursor = false
+        var longPressedZwnj = false
+        val stepPx = dp(10).toFloat()
+
+        val zwnjRunnable = Runnable {
+            if (draggingCursor || isRecording || typingLang != "fa") return@Runnable
+            longPressedZwnj = true
+            showAltPopup(tv, "نیم‌فاصله")
+            commitTypedText(KeyboardData.ZWNJ)
+        }
+
+        tv.setOnTouchListener { v, event ->
+            if (isTalkBackEnabled()) return@setOnTouchListener false
+            if (isRecording) return@setOnTouchListener true
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    flushPendingDownCommit()
+                    v.isPressed = true
+                    downX = event.x
+                    draggingCursor = false
+                    longPressedZwnj = false
+                    if (typingLang == "fa") {
+                        mainHandler.postDelayed(zwnjRunnable, 420L)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.x - downX
+                    if (abs(dx) >= stepPx) {
+                        mainHandler.removeCallbacks(zwnjRunnable)
+                        draggingCursor = true
+                        val steps = (dx / stepPx).toInt()
+                        val keyCode = if (steps < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+                        repeat(abs(steps)) {
+                            currentInputConnection?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+                            currentInputConnection?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+                        }
+                        downX += steps * stepPx
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    v.isPressed = false
+                    mainHandler.removeCallbacks(zwnjRunnable)
+                    if (!draggingCursor && !longPressedZwnj) {
+                        commitSpaceAndLearn()
+                    }
+                    true
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    v.isPressed = false
+                    mainHandler.removeCallbacks(zwnjRunnable)
+                    true
+                }
+                else -> false
             }
         }
+        return tv
     }
 
     private fun createShiftKey(weight: Float): View {
+        val c = colors
         val active = shiftState != ShiftState.OFF
-        val bg = if (active) Color.parseColor("#5a5a5a") else Color.TRANSPARENT
-        val ink = Color.parseColor("#e8e8e8")
         return ImageButton(this).apply {
+            shiftKeyIcon = this
             layoutParams = keyMarginParams(weight)
-            background = makeKeyDrawable(bg, dp(14).toFloat(), isTransparentBase = !active)
+            background = makeKeyDrawable(if (active) c.accent else c.special, dp(8).toFloat())
             isSoundEffectsEnabled = false
             setImageResource(if (shiftState == ShiftState.CAPS) R.drawable.ic_shift_filled else R.drawable.ic_shift)
-            imageTintList = ColorStateList.valueOf(ink)
+            imageTintList = ColorStateList.valueOf(if (active) c.accentInk else c.specialInk)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             setPadding(dp(8), dp(8), dp(8), dp(8))
             contentDescription = getString(R.string.cd_shift)
             setOnClickListener {
-                performKeyHaptic(this)
+                flushPendingDownCommit()
                 val now = System.currentTimeMillis()
                 shiftState = if (now - lastShiftTapMs < 350L) {
                     ShiftState.CAPS
@@ -1114,28 +1644,38 @@ class TinyAsrImeService : InputMethodService() {
                     if (shiftState == ShiftState.OFF) ShiftState.ON else ShiftState.OFF
                 }
                 lastShiftTapMs = now
-                rebuildKeyboardPanel()
+                updateShiftVisualsInPlace()
             }
         }
     }
 
     private fun createBackspaceKey(weight: Float): View {
-        val ink = Color.parseColor("#e8e8e8")
+        val c = colors
         val btn = ImageButton(this).apply {
             layoutParams = keyMarginParams(weight)
-            background = makeKeyDrawable(Color.TRANSPARENT, dp(14).toFloat(), isTransparentBase = true)
+            background = makeKeyDrawable(c.special, dp(8).toFloat())
             isSoundEffectsEnabled = false
+            isClickable = true
+            isFocusable = true
             setImageResource(R.drawable.ic_backspace)
-            imageTintList = ColorStateList.valueOf(ink)
+            imageTintList = ColorStateList.valueOf(c.specialInk)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             setPadding(dp(8), dp(8), dp(8), dp(8))
             contentDescription = getString(R.string.cd_backspace)
         }
+        // TalkBack activation
+        btn.setOnClickListener {
+            if (isRecording) return@setOnClickListener
+            flushPendingDownCommit()
+            handleBackspace()
+        }
         btn.setOnTouchListener { v, event ->
+            if (isTalkBackEnabled()) return@setOnTouchListener false
+            if (isRecording) return@setOnTouchListener true
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    flushPendingDownCommit()
                     v.isPressed = true
-                    performKeyHaptic(v)
                     handleBackspace()
                     startBackspaceRepeat()
                     true
@@ -1151,476 +1691,167 @@ class TinyAsrImeService : InputMethodService() {
         return btn
     }
 
-    private fun createGlobeKey(weight: Float, nextLangCode: String): View {
-        val btn = ImageButton(this).apply {
+    private fun createGlobeKey(weight: Float): View {
+        val c = colors
+        return ImageButton(this).apply {
             layoutParams = keyMarginParams(weight)
-            background = makeKeyDrawable(Color.TRANSPARENT, dp(14).toFloat(), isTransparentBase = true)
+            background = makeKeyDrawable(c.special, dp(8).toFloat())
             setImageResource(R.drawable.ic_globe)
-            imageTintList = ColorStateList.valueOf(Color.parseColor("#e8e8e8"))
+            imageTintList = ColorStateList.valueOf(c.specialInk)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             setPadding(dp(8), dp(8), dp(8), dp(8))
             contentDescription = getString(R.string.cd_globe)
             isSoundEffectsEnabled = false
+            setOnClickListener {
+                flushPendingDownCommit()
+                toggleTypingLanguage()
+            }
+            setOnLongClickListener {
+                switchToPreviousKeyboard()
+                true
+            }
         }
-        btn.setOnClickListener { toggleTypingLanguage() }
-        btn.setOnLongClickListener {
-            switchToPreviousKeyboard()
-            true
-        }
-        return btn
     }
 
     private fun createEnterKey(weight: Float): View {
+        val c = colors
+        val iconRes = when {
+            isMultiLineField -> if (typingLang == "fa") R.drawable.ic_enter_rtl else R.drawable.ic_enter
+            enterImeAction == EditorInfo.IME_ACTION_SEARCH -> R.drawable.ic_search
+            enterImeAction == EditorInfo.IME_ACTION_SEND -> R.drawable.ic_send
+            enterImeAction == EditorInfo.IME_ACTION_DONE -> R.drawable.ic_check
+            enterImeAction == EditorInfo.IME_ACTION_NEXT -> R.drawable.ic_next
+            else -> if (typingLang == "fa") R.drawable.ic_enter_rtl else R.drawable.ic_enter
+        }
         return ImageButton(this).apply {
             layoutParams = keyMarginParams(weight)
-            background = makeKeyDrawable(Color.parseColor("#0b4f6c"), dp(999).toFloat())
+            background = makeKeyDrawable(c.accent, dp(8).toFloat())
             isSoundEffectsEnabled = false
-            setImageResource(if (typingLang == "fa") R.drawable.ic_enter_rtl else R.drawable.ic_enter)
-            val ink = Color.WHITE
-            imageTintList = ColorStateList.valueOf(ink)
+            setImageResource(iconRes)
+            imageTintList = ColorStateList.valueOf(c.accentInk)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             setPadding(dp(8), dp(8), dp(8), dp(8))
             contentDescription = getString(R.string.cd_enter)
             setOnClickListener {
-                performKeyHaptic(this)
+                if (isRecording) return@setOnClickListener
+                flushPendingDownCommit()
                 handleEnter()
             }
         }
     }
 
     // =========================================================================
-    // Theme Picker Overlay
-    // =========================================================================
-
-    private fun buildThemePickerContent() {
-        val overlay = themeOverlay ?: return
-        overlay.removeAllViews()
-
-        val isDark = kbPrefs.isDark
-        val surface = if (isDark) Color.parseColor("#1f1b24") else Color.WHITE
-        val surface2 = if (isDark) Color.parseColor("#2e2836") else Color.parseColor("#f2edf7")
-        val ink = if (isDark) Color.parseColor("#f2eef7") else Color.parseColor("#211d2b")
-        val muted = if (isDark) Color.parseColor("#b5adc2") else Color.parseColor("#6b6378")
-        val primary = colors.accent
-        val primaryInk = KeyboardData.inkFor(primary)
-
-        val sheet = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutDirection = View.LAYOUT_DIRECTION_RTL
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                gravity = Gravity.BOTTOM
-            }
-            background = GradientDrawable().apply {
-                setColor(surface)
-                cornerRadii = floatArrayOf(
-                    dp(28).toFloat(), dp(28).toFloat(),
-                    dp(28).toFloat(), dp(28).toFloat(),
-                    0f, 0f, 0f, 0f
-                )
-            }
-            setPadding(dp(16), dp(14), dp(16), dp(16))
-            isClickable = true
-        }
-
-        // Header
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(10) }
-        }
-        header.addView(ImageView(this).apply {
-            setImageResource(R.drawable.ic_palette)
-            imageTintList = ColorStateList.valueOf(primary)
-            layoutParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(8) }
-        })
-        header.addView(TextView(this).apply {
-            text = getString(R.string.theme_picker_title)
-            setTextColor(ink)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-            setTypeface(null, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        // Reset button
-        header.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            background = makeKeyDrawable(surface2, dp(999).toFloat())
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { marginEnd = dp(6) }
-            addView(ImageView(this@TinyAsrImeService).apply {
-                setImageResource(R.drawable.ic_reset)
-                imageTintList = ColorStateList.valueOf(ink)
-                layoutParams = LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginEnd = dp(4) }
-            })
-            addView(TextView(this@TinyAsrImeService).apply {
-                text = getString(R.string.theme_reset)
-                setTextColor(ink)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-                setTypeface(null, Typeface.BOLD)
-            })
-            setOnClickListener {
-                performKeyHaptic(this)
-                kbPrefs.resetTheme()
-                colors = kbPrefs.resolveThemeColors()
-                applyKeyboardHeight(kbPrefs.heightDp)
-                applyThemeToChrome()
-                rebuildKeyboardPanel()
-                buildThemePickerContent()
-            }
-        })
-        // Close button
-        header.addView(ImageButton(this).apply {
-            setImageResource(R.drawable.ic_close)
-            imageTintList = ColorStateList.valueOf(ink)
-            background = makeKeyDrawable(surface2, dp(999).toFloat())
-            scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            layoutParams = LinearLayout.LayoutParams(dp(34), dp(34))
-            contentDescription = getString(R.string.btn_close)
-            setOnClickListener {
-                themePickerOpen = false
-                overlayVisibility()
-            }
-        })
-        sheet.addView(header)
-
-        // Light / Dark segmented toggle
-        val modeRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(36)
-            ).apply { bottomMargin = dp(10) }
-        }
-        fun modePill(label: String, iconRes: Int, selected: Boolean, darkTarget: Boolean): View {
-            return LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                    marginStart = dp(3)
-                    marginEnd = dp(3)
-                }
-                background = makeKeyDrawable(if (selected) primary else surface2, dp(999).toFloat())
-                addView(ImageView(this@TinyAsrImeService).apply {
-                    setImageResource(iconRes)
-                    imageTintList = ColorStateList.valueOf(if (selected) primaryInk else ink)
-                    layoutParams = LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(6) }
-                })
-                addView(TextView(this@TinyAsrImeService).apply {
-                    text = label
-                    setTextColor(if (selected) primaryInk else ink)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                    setTypeface(null, Typeface.BOLD)
-                })
-                setOnClickListener {
-                    performKeyHaptic(this)
-                    kbPrefs.isDark = darkTarget
-                    colors = kbPrefs.resolveThemeColors()
-                    applyThemeToChrome()
-                    rebuildKeyboardPanel()
-                    buildThemePickerContent()
-                }
-            }
-        }
-        modeRow.addView(modePill(getString(R.string.theme_mode_light), R.drawable.ic_sun, !isDark, false))
-        modeRow.addView(modePill(getString(R.string.theme_mode_dark), R.drawable.ic_moon, isDark, true))
-        sheet.addView(modeRow)
-
-        // Preset themes 3x3 grid
-        sheet.addView(TextView(this).apply {
-            text = getString(R.string.theme_presets_label)
-            setTextColor(muted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTypeface(null, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = dp(6) }
-        })
-
-        KeyboardData.presets.chunked(3).forEach { rowPresets ->
-            val r = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = dp(6) }
-            }
-            for (preset in rowPresets) {
-                val pal = if (isDark) preset.dark else preset.light
-                val selected = kbPrefs.themeId == preset.id
-                val card = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    gravity = Gravity.CENTER_HORIZONTAL
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                        marginStart = dp(3)
-                        marginEnd = dp(3)
-                    }
-                    background = GradientDrawable().apply {
-                        setColor(surface2)
-                        cornerRadius = dp(16).toFloat()
-                        if (selected) setStroke(dp(2), primary)
-                    }
-                    setPadding(dp(5), dp(5), dp(5), dp(4))
-                    setOnClickListener {
-                        performKeyHaptic(this)
-                        kbPrefs.themeId = preset.id
-                        colors = kbPrefs.resolveThemeColors()
-                        applyThemeToChrome()
-                        rebuildKeyboardPanel()
-                        buildThemePickerContent()
-                    }
-                }
-                // Mini preview
-                val preview = FrameLayout(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        dp(30)
-                    )
-                    background = GradientDrawable().apply {
-                        setColor(pal.bg)
-                        cornerRadius = dp(10).toFloat()
-                    }
-                    setPadding(dp(4), dp(4), dp(4), dp(4))
-                }
-                val pCol = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    layoutDirection = View.LAYOUT_DIRECTION_LTR
-                    layoutParams = FrameLayout.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                }
-                val topMini = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
-                        bottomMargin = dp(2)
-                    }
-                }
-                repeat(4) {
-                    topMini.addView(View(this).apply {
-                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                            marginStart = dp(1)
-                            marginEnd = dp(1)
-                        }
-                        background = GradientDrawable().apply {
-                            setColor(pal.key)
-                            cornerRadius = dp(3).toFloat()
-                        }
-                    })
-                }
-                val botMini = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
-                }
-                botMini.addView(View(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                        marginEnd = dp(1)
-                    }
-                    background = GradientDrawable().apply {
-                        setColor(pal.special)
-                        cornerRadius = dp(3).toFloat()
-                    }
-                })
-                botMini.addView(View(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 2f).apply {
-                        marginStart = dp(1)
-                        marginEnd = dp(1)
-                    }
-                    background = GradientDrawable().apply {
-                        setColor(pal.key)
-                        cornerRadius = dp(999).toFloat()
-                    }
-                })
-                botMini.addView(View(this).apply {
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                        marginStart = dp(1)
-                    }
-                    background = GradientDrawable().apply {
-                        setColor(pal.accent)
-                        cornerRadius = dp(3).toFloat()
-                    }
-                })
-                pCol.addView(topMini)
-                pCol.addView(botMini)
-                preview.addView(pCol)
-
-                if (selected) {
-                    preview.addView(ImageView(this).apply {
-                        setImageResource(R.drawable.ic_check)
-                        imageTintList = ColorStateList.valueOf(primaryInk)
-                        background = GradientDrawable().apply {
-                            setColor(primary)
-                            cornerRadius = dp(999).toFloat()
-                        }
-                        setPadding(dp(2), dp(2), dp(2), dp(2))
-                        layoutParams = FrameLayout.LayoutParams(dp(16), dp(16)).apply {
-                            gravity = Gravity.TOP or Gravity.START
-                        }
-                    })
-                }
-                card.addView(preview)
-                card.addView(TextView(this).apply {
-                    text = preset.nameFa
-                    setTextColor(ink)
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                    setTypeface(null, Typeface.BOLD)
-                    layoutParams = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { topMargin = dp(2) }
-                })
-                r.addView(card)
-            }
-            sheet.addView(r)
-        }
-
-        // Height slider
-        val heightLabelRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(4) }
-        }
-        val heightValTv = TextView(this).apply {
-            text = "${kbPrefs.heightDp}dp"
-            setTextColor(muted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-        }
-        heightLabelRow.addView(TextView(this).apply {
-            text = getString(R.string.theme_height_label)
-            setTextColor(muted)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTypeface(null, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        heightLabelRow.addView(heightValTv)
-        sheet.addView(heightLabelRow)
-
-        sheet.addView(SeekBar(this).apply {
-            max = KeyboardPrefs.MAX_HEIGHT_DP - KeyboardPrefs.MIN_HEIGHT_DP
-            progress = kbPrefs.heightDp - KeyboardPrefs.MIN_HEIGHT_DP
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
-                    val h = KeyboardPrefs.MIN_HEIGHT_DP + progress
-                    heightValTv.text = "${h}dp"
-                    if (fromUser) {
-                        kbPrefs.heightDp = h
-                        applyKeyboardHeight(h)
-                    }
-                }
-                override fun onStartTrackingTouch(sb: SeekBar?) {}
-                override fun onStopTrackingTouch(sb: SeekBar?) {}
-            })
-        })
-
-        // Open SettingsActivity button (models & glossary)
-        sheet.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            background = makeKeyDrawable(surface2, dp(14).toFloat())
-            setPadding(dp(12), dp(9), dp(12), dp(9))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(8) }
-            addView(ImageView(this@TinyAsrImeService).apply {
-                setImageResource(R.drawable.ic_settings)
-                imageTintList = ColorStateList.valueOf(primary)
-                layoutParams = LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(8) }
-            })
-            addView(TextView(this@TinyAsrImeService).apply {
-                text = getString(R.string.theme_open_settings)
-                setTextColor(ink)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setTypeface(null, Typeface.BOLD)
-            })
-            setOnClickListener {
-                themePickerOpen = false
-                overlayVisibility()
-                openSettings()
-            }
-        })
-
-        overlay.addView(sheet)
-    }
-
-    // =========================================================================
-    // Typing Helpers (Suggestions, Language Toggle, Popup, Backspace Repeat)
+    // Typing & Suggestion Helpers
     // =========================================================================
 
     private fun toggleTypingLanguage() {
         typingLang = if (typingLang == "fa") "en" else "fa"
         kbPrefs.typingLang = typingLang
         shiftState = ShiftState.OFF
-        if (kbPanel == KbPanel.EMOJI) kbPanel = KbPanel.LETTERS
-
-        // Keep voice mode aligned safely when switching typing language
-        if (!isRecording) {
-            val targetMode = if (typingLang == "fa") VoiceMode.FA else VoiceMode.EN_FA
-            if (currentMode != targetMode) {
-                currentMode = targetMode
-                modelManager.setActiveMode(targetMode)
-                activeLangCode = if (targetMode == VoiceMode.FA) "fa" else "en"
-                if (targetMode == VoiceMode.EN_FA) modelManager.setBilingualLang("en")
-                preloadModelAsync()
-            }
-        }
-
-        // Rebuild toolbar so its direction mirrors the new language.
-        val container = kbContainer
-        val oldBar = topBarView
-        if (container != null && oldBar != null) {
-            val idx = container.indexOfChild(oldBar)
-            container.removeView(oldBar)
-            val newBar = buildTopBar()
-            topBarView = newBar
-            container.addView(newBar, if (idx >= 0) idx else 0)
-        }
+        if (kbPanel == KbPanel.EMOJI || kbPanel == KbPanel.CLIPBOARD) kbPanel = KbPanel.LETTERS
         applyThemeToChrome()
         rebuildKeyboardPanel()
         updateSuggestions()
+        refreshTopBarMode()
         refreshUiState()
     }
 
     private fun commitTypedText(text: String) {
+        if (isRecording) return
         hasComposingText = false
+        pendingClipboardValue = null
         currentInputConnection?.commitText(text, 1)
         updateSuggestions()
     }
 
+    private fun commitSpaceAndLearn() {
+        val word = getCurrentWordPrefix()
+        if (word.isNotEmpty() && !isPasswordField && !isIncognitoField && !isEmailOrUriField) {
+            suggestionEngine.learnWordAsync(word, typingLang, allowLearning = true)
+            val prevBefore = getPreviousWord(skipTrailingWord = true)
+            if (prevBefore.isNotEmpty()) {
+                suggestionEngine.learnBigramAsync(prevBefore, word, typingLang, allowLearning = true)
+            }
+        }
+        commitTypedText(" ")
+    }
+
+    /**
+     * Extracts ONLY trailing letters/digits/ZWNJ before the cursor so surrounding
+     * punctuation (e.g. «سلام or خوبی؟) is never deleted by applySuggestion().
+     */
     private fun getCurrentWordPrefix(): String {
         val ic = currentInputConnection ?: return ""
         val before = ic.getTextBeforeCursor(40, 0)?.toString() ?: return ""
-        val parts = before.split(Regex("[\\s\\n]+"))
-        return parts.lastOrNull() ?: ""
+        if (before.isEmpty()) return ""
+        var i = before.length - 1
+        while (i >= 0) {
+            val ch = before[i]
+            if (ch.isLetterOrDigit() || ch == '\u200C' || ch == '\'') {
+                i--
+            } else {
+                break
+            }
+        }
+        return before.substring(i + 1)
+    }
+
+    /** Returns the word immediately before the cursor's trailing whitespace (or before the active word). */
+    private fun getPreviousWord(skipTrailingWord: Boolean = false): String {
+        val ic = currentInputConnection ?: return ""
+        val before = ic.getTextBeforeCursor(80, 0)?.toString() ?: return ""
+        if (before.isEmpty()) return ""
+        var i = before.length - 1
+        if (skipTrailingWord) {
+            while (i >= 0 && (before[i].isLetterOrDigit() || before[i] == '\u200C' || before[i] == '\'')) i--
+        }
+        // Skip trailing spaces / newlines
+        while (i >= 0 && before[i].isWhitespace()) i--
+        if (i < 0) return ""
+        val end = i + 1
+        while (i >= 0 && (before[i].isLetterOrDigit() || before[i] == '\u200C' || before[i] == '\'')) i--
+        return before.substring(i + 1, end)
     }
 
     private fun updateSuggestions() {
+        if (isPasswordField || isNumericField || isEmailOrUriField || kbPanel != KbPanel.LETTERS) {
+            currentSuggestionsPrefix = ""
+            currentBigramPrevWord = ""
+            suggestionButtons.forEach { it.text = "" }
+            refreshTopBarMode()
+            return
+        }
         val prefix = getCurrentWordPrefix()
-        val list = KeyboardData.suggestionsFor(prefix, typingLang)
-        suggestionButtons.forEachIndexed { idx, tv ->
-            tv.text = list.getOrElse(idx) { "" }
+        currentSuggestionsPrefix = prefix
+        if (prefix.isEmpty()) {
+            val prevWord = getPreviousWord(skipTrailingWord = false)
+            currentBigramPrevWord = prevWord
+            if (prevWord.isEmpty()) {
+                suggestionButtons.forEach { it.text = "" }
+                refreshTopBarMode()
+                return
+            }
+            suggestionEngine.predictNextAsync(prevWord, typingLang) { resultPrev, ordered ->
+                if (currentSuggestionsPrefix.isNotEmpty() || resultPrev != currentBigramPrevWord) return@predictNextAsync
+                suggestionButtons.forEachIndexed { idx, tv ->
+                    tv.text = ordered.getOrElse(idx) { "" }
+                }
+                refreshTopBarMode()
+            }
+            return
+        }
+        currentBigramPrevWord = ""
+        suggestionEngine.suggestAsync(prefix, typingLang) { resultPrefix, ordered ->
+            if (resultPrefix != currentSuggestionsPrefix) return@suggestAsync
+            suggestionButtons.forEachIndexed { idx, tv ->
+                tv.text = ordered.getOrElse(idx) { "" }
+            }
+            refreshTopBarMode()
         }
     }
 
     private fun applySuggestion(word: String) {
-        if (word.isEmpty()) return
+        if (word.isEmpty() || isRecording) return
         val ic = currentInputConnection ?: return
         val prefix = getCurrentWordPrefix()
         ic.beginBatchEdit()
@@ -1630,6 +1861,52 @@ class TinyAsrImeService : InputMethodService() {
         ic.commitText("$word ", 1)
         ic.endBatchEdit()
         hasComposingText = false
+        if (!isPasswordField && !isIncognitoField) {
+            suggestionEngine.learnWordAsync(word, typingLang, allowLearning = true)
+            val prevForBi = if (prefix.isEmpty()) currentBigramPrevWord else getPreviousWord(skipTrailingWord = true)
+            if (prevForBi.isNotEmpty()) {
+                suggestionEngine.learnBigramAsync(prevForBi, word, typingLang, allowLearning = true)
+            }
+        }
+        updateSuggestions()
+    }
+
+    /** Grapheme-cluster-safe backspace (deletes composite ZWJ emojis in one tap). */
+    private fun handleBackspace() {
+        val ic = currentInputConnection ?: return
+        val selected = ic.getSelectedText(0)
+        if (!selected.isNullOrEmpty()) {
+            ic.commitText("", 1)
+        } else {
+            val before = ic.getTextBeforeCursor(24, 0)?.toString()
+            if (!before.isNullOrEmpty()) {
+                val bi = BreakIterator.getCharacterInstance()
+                bi.setText(before)
+                val end = bi.last()
+                val start = bi.previous()
+                val deleteLen = if (start != BreakIterator.DONE && end > start) end - start else 1
+                ic.deleteSurroundingText(deleteLen, 0)
+            } else {
+                ic.deleteSurroundingText(1, 0)
+            }
+        }
+        hasComposingText = false
+        updateSuggestions()
+    }
+
+    private fun handleEnter() {
+        val word = getCurrentWordPrefix()
+        if (word.isNotEmpty() && !isPasswordField && !isIncognitoField && !isEmailOrUriField) {
+            suggestionEngine.learnWordAsync(word, typingLang, allowLearning = true)
+        }
+        val ic = currentInputConnection ?: return
+        if (!isMultiLineField && enterImeAction != EditorInfo.IME_ACTION_NONE && enterImeAction != EditorInfo.IME_ACTION_UNSPECIFIED) {
+            ic.performEditorAction(enterImeAction)
+        } else {
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+        }
+        hasComposingText = false
         updateSuggestions()
     }
 
@@ -1637,23 +1914,18 @@ class TinyAsrImeService : InputMethodService() {
         dismissAltPopup()
         val tv = TextView(this).apply {
             text = altText
-            setTextColor(KeyboardData.inkFor(colors.accent))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+            setTextColor(colors.accentInk)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
-                setColor(this@TinyAsrImeService.colors.accent)
-                cornerRadius = dp(12).toFloat()
+                setColor(colors.accent)
+                cornerRadius = dp(10).toFloat()
             }
-            setPadding(dp(14), dp(6), dp(14), dp(6))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
             elevation = dp(6).toFloat()
         }
-        val pw = PopupWindow(
-            tv,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            false
-        ).apply {
+        val pw = PopupWindow(tv, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, false).apply {
             isTouchable = false
             isClippingEnabled = false
         }
@@ -1667,7 +1939,7 @@ class TinyAsrImeService : InputMethodService() {
         }
         val dismiss = Runnable { dismissAltPopup() }
         altDismissRunnable = dismiss
-        mainHandler.postDelayed(dismiss, 240L)
+        mainHandler.postDelayed(dismiss, 280L)
     }
 
     private fun dismissAltPopup() {
@@ -1702,13 +1974,12 @@ class TinyAsrImeService : InputMethodService() {
 
     private fun makeKeyDrawable(baseColor: Int, radiusPx: Float, isTransparentBase: Boolean = false): StateListDrawable {
         val pressedColor = if (isTransparentBase) {
-            Color.parseColor("#3a3a3a")
+            KeyboardData.withAlpha(colors.specialInk, 38)
         } else {
-            val lum = KeyboardData.relativeLuminance(baseColor)
-            if (lum > 0.35) {
+            if (KeyboardData.relativeLuminance(baseColor) > 0.35) {
                 KeyboardData.blend(baseColor, Color.BLACK, 0.12f)
             } else {
-                KeyboardData.blend(baseColor, Color.WHITE, 0.16f)
+                KeyboardData.blend(baseColor, Color.WHITE, 0.14f)
             }
         }
         val normal = GradientDrawable().apply {
@@ -1726,19 +1997,21 @@ class TinyAsrImeService : InputMethodService() {
     }
 
     private fun computeKeyFontSp(): Float {
-        val hDp = kbPrefs.heightDp.toFloat()
-        return (hDp / 17.5f).coerceIn(16f, 23f)
+        val isLandscape = resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+        if (isLandscape) return 16f
+        return (kbPrefs.heightDp / 15.5f).coerceIn(17f, 22f)
     }
 
-    // No vibration and no key sound while typing (user request).
-    private fun performKeyHaptic(view: View) {
+    private fun isTalkBackEnabled(): Boolean {
+        val am = getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager ?: return false
+        return am.isTouchExplorationEnabled
     }
 
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density).roundToInt()
 
     // =========================================================================
-    // Existing Offline Voice-Typing Logic (INTACT)
+    // Offline Voice-Typing Logic (Fixed race conditions & stuck status)
     // =========================================================================
 
     private fun switchMode(mode: VoiceMode) {
@@ -1746,7 +2019,7 @@ class TinyAsrImeService : InputMethodService() {
         if (isRecording) stopRecording()
         currentMode = mode
         modelManager.setActiveMode(mode)
-        activeLangCode = if (mode == VoiceMode.FA) "fa" else modelManager.getBilingualLang()
+        updateMicVisual()
         refreshUiState()
         preloadModelAsync()
     }
@@ -1755,123 +2028,112 @@ class TinyAsrImeService : InputMethodService() {
         val status = modelManager.getStatus()
         updateMicVisual()
         waveformView?.setActive(isRecording)
-
-        val showWarning = !isRecording && (
-            !hasAudioPermission() ||
-                !status.vadReady ||
-                modelManager.resolveAsrModel(currentMode) == null
-            )
+        updateRecordingDimState()
+        refreshTopBarMode()
 
         if (isRecording) {
-            setStatusBanner(
-                visible = true,
-                text = voiceStatusText.ifBlank { getString(R.string.status_listening) },
-                isRecordingStyle = true,
-                showWaveform = true
-            )
-        } else if (voiceStatusIsTransient && voiceStatusText.isNotEmpty()) {
-            setStatusBanner(
-                visible = true,
-                text = voiceStatusText,
-                isRecordingStyle = voiceStatusIsError,
-                showWaveform = false
-            )
-        } else if (showWarning) {
+            recordingStatusText?.text = voiceStatusText.ifBlank { getString(R.string.status_listening) }
+            setStatusBanner(visible = false, text = "")
+            return
+        }
+
+        if (voiceStatusIsTransient && voiceStatusText.isNotEmpty()) {
+            setStatusBanner(visible = true, text = voiceStatusText)
+            return
+        }
+
+        val showWarning = !hasAudioPermission() ||
+            !status.vadReady ||
+            modelManager.resolveAsrModel(currentMode) == null
+
+        if (showWarning) {
             val warnText = when {
                 !hasAudioPermission() -> getString(R.string.status_need_mic_permission)
                 !status.vadReady -> getString(R.string.status_missing_vad)
                 else -> getString(R.string.status_missing_model)
             }
-            setStatusBanner(
-                visible = true,
-                text = warnText,
-                isRecordingStyle = true,
-                showWaveform = false
-            )
+            setStatusBanner(visible = true, text = warnText)
         } else {
-            setStatusBanner(visible = false, text = "", isRecordingStyle = false, showWaveform = false)
+            setStatusBanner(visible = false, text = "")
         }
     }
 
-    private fun setStatusBanner(
-        visible: Boolean,
-        text: String,
-        isRecordingStyle: Boolean,
-        showWaveform: Boolean
-    ) {
+    private fun setStatusBanner(visible: Boolean, text: String) {
         val banner = statusBanner ?: return
         banner.visibility = if (visible) View.VISIBLE else View.GONE
         if (!visible) return
-        val bg = if (isRecordingStyle) Color.parseColor("#f9dedc") else colors.special
-        val fg = if (isRecordingStyle) Color.parseColor("#7a1a14") else KeyboardData.inkFor(colors.special)
         banner.background = GradientDrawable().apply {
-            setColor(bg)
-            cornerRadius = dp(12).toFloat()
+            setColor(colors.dangerBg)
+            cornerRadius = dp(8).toFloat()
         }
-        statusText?.text = text
-        statusText?.setTextColor(fg)
-        waveformView?.visibility = if (showWaveform) View.VISIBLE else View.GONE
+        statusBannerText?.text = text
+        statusBannerText?.setTextColor(colors.dangerInk)
+    }
+
+    private fun cancelStatusAutoClear() {
+        statusClearRunnable?.let { mainHandler.removeCallbacks(it) }
+        statusClearRunnable = null
     }
 
     private fun showVoiceStatus(message: String, isError: Boolean = false, autoClearMs: Long = 0L) {
+        cancelStatusAutoClear()
         voiceStatusText = message
         voiceStatusIsError = isError
         voiceStatusIsTransient = true
         refreshUiState()
         if (autoClearMs > 0L) {
-            mainHandler.postDelayed({
+            val r = Runnable {
                 if (!isRecording && voiceStatusText == message) {
                     voiceStatusIsTransient = false
                     voiceStatusIsError = false
                     voiceStatusText = ""
                     refreshUiState()
                 }
-            }, autoClearMs)
+            }
+            statusClearRunnable = r
+            mainHandler.postDelayed(r, autoClearMs)
         }
     }
 
     private fun toggleRecording() {
-        if (isRecording) {
-            stopRecording()
-        } else {
-            startRecording()
-        }
+        if (isRecording) stopRecording() else startRecording()
     }
 
     private fun startRecording() {
+        flushPendingDownCommit()
         if (!hasAudioPermission()) {
-            showVoiceStatus(getString(R.string.status_need_mic_permission), isError = true)
+            showVoiceStatus(getString(R.string.status_need_mic_permission), isError = true, autoClearMs = 3500L)
             openSettings()
             return
         }
 
         val vadFile = modelManager.getFile(ModelKind.VAD)
-        if (!vadFile.exists() || vadFile.length() < 1024L) {
-            showVoiceStatus(getString(R.string.status_missing_vad), isError = true)
+        if (!modelManager.isReady(ModelKind.VAD)) {
+            showVoiceStatus(getString(R.string.status_missing_vad), isError = true, autoClearMs = 3500L)
             openSettings()
             return
         }
 
         val resolved = modelManager.resolveAsrModel(currentMode)
         if (resolved == null) {
-            showVoiceStatus(getString(R.string.status_missing_model), isError = true)
+            showVoiceStatus(getString(R.string.status_missing_model), isError = true, autoClearMs = 3500L)
             openSettings()
             return
         }
 
         val (asrFile, fallbackLang) = resolved
-        val useAutoLid = (currentMode == VoiceMode.EN_FA) && modelManager.isReady(ModelKind.LID)
+        val useAutoLid = (currentMode == VoiceMode.EN_FA) &&
+            modelManager.isReady(ModelKind.EN_FA) &&
+            modelManager.isReady(ModelKind.LID)
+
         val dictation = Dictation(editorGeneration, fallbackLang)
         activeDictation = dictation
-
+        cancelStatusAutoClear()
         voiceStatusText = getString(R.string.status_loading)
         voiceStatusIsError = false
         voiceStatusIsTransient = false
-        updateMicVisual()
-        waveformView?.setActive(true)
+        pendingClipboardValue = null
         refreshUiState()
-
-        asrExecutor.execute { openEngine(dictation, asrFile, vadFile, useAutoLid) }
 
         var startError: String? = null
         val started = audioRecorder.start(
@@ -1882,29 +2144,31 @@ class TinyAsrImeService : InputMethodService() {
                 try {
                     asrExecutor.execute { processAudioChunk(dictation, samples, count) }
                 } catch (_: RejectedExecutionException) {
-                    // The service is being destroyed.
                 }
             },
             onError = { msg ->
                 startError = msg
                 mainHandler.post {
                     if (activeDictation === dictation) {
-                        stopRecording()
-                        showVoiceStatus(msg, isError = true, autoClearMs = 3500L)
+                        abortRecording(dictation, msg)
+                        asrExecutor.execute { finishEngine(dictation) }
                     }
                 }
             }
         )
 
         if (!started) {
-            abortRecording(dictation, startError)
-            asrExecutor.execute { finishEngine(dictation) }
+            dictation.cancelled.set(true)
+            abortRecording(dictation, startError ?: "خطا در راه‌اندازی میکروفون")
+            return
         }
+
+        asrExecutor.execute { openEngine(dictation, asrFile, vadFile, useAutoLid) }
     }
 
-    /** Main thread: give up on [dictation] and keep [message] on screen. */
     private fun abortRecording(dictation: Dictation, message: String?) {
         if (activeDictation !== dictation) return
+        dictation.cancelled.set(true)
         activeDictation = null
         audioRecorder.stop()
         if (message != null) {
@@ -1917,8 +2181,8 @@ class TinyAsrImeService : InputMethodService() {
         }
     }
 
-    /** asrExecutor: load the models and, unless the language is still unknown, open the session. */
     private fun openEngine(dictation: Dictation, asrFile: File, vadFile: File, useAutoLid: Boolean) {
+        if (dictation.cancelled.get()) return
         engineDictation = null
         if (!ensureModelLoaded(asrFile, vadFile)) {
             val err = TinyAsrNative.nativeGetLastError().ifBlank { "unknown" }
@@ -1927,6 +2191,7 @@ class TinyAsrImeService : InputMethodService() {
             }
             return
         }
+        if (dictation.cancelled.get()) return
 
         if (useAutoLid) ensureLidLoaded(modelManager.getFile(ModelKind.LID), vadFile)
         awaitingLid = useAutoLid && lidHandle != 0L
@@ -1938,6 +2203,10 @@ class TinyAsrImeService : InputMethodService() {
             mainHandler.post {
                 abortRecording(dictation, getString(R.string.status_session_error, err))
             }
+            return
+        }
+        if (dictation.cancelled.get()) {
+            freeSessionInternal()
             return
         }
 
@@ -1954,6 +2223,7 @@ class TinyAsrImeService : InputMethodService() {
 
     private fun stopRecording() {
         val dictation = activeDictation ?: return
+        dictation.cancelled.set(true)
         activeDictation = null
         audioRecorder.stop()
         updateMicVisual()
@@ -1963,27 +2233,28 @@ class TinyAsrImeService : InputMethodService() {
         asrExecutor.execute { finishEngine(dictation) }
     }
 
-    /** asrExecutor: flush buffered audio, emit the final words and close the session. */
     private fun finishEngine(dictation: Dictation) {
-        if (engineDictation !== dictation) return
+        if (engineDictation === dictation) {
+            if (awaitingLid && lidCount > 0) startSessionFromLidBuffer(dictation)
+            awaitingLid = false
 
-        if (awaitingLid && lidCount > 0) startSessionFromLidBuffer(dictation)
-        awaitingLid = false
-
-        if (sessionHandle != 0L) {
-            handleEventsJson(dictation, TinyAsrNative.nativeSessionFinish(sessionHandle))
-            freeSessionInternal()
+            if (sessionHandle != 0L) {
+                handleEventsJson(dictation, TinyAsrNative.nativeSessionFinish(sessionHandle))
+                freeSessionInternal()
+            }
+            engineDictation = null
         }
-        engineDictation = null
 
         mainHandler.post {
             if (dictation.editorGeneration == editorGeneration) {
                 currentInputConnection?.finishComposingText()
                 hasComposingText = false
             }
-            voiceStatusIsTransient = false
-            voiceStatusIsError = false
-            voiceStatusText = ""
+            // Never clobber an active error message; only clear "finalizing"
+            if (!voiceStatusIsError) {
+                voiceStatusIsTransient = false
+                voiceStatusText = ""
+            }
             refreshUiState()
             updateSuggestions()
         }
@@ -1993,14 +2264,11 @@ class TinyAsrImeService : InputMethodService() {
         val vadFile = modelManager.getFile(ModelKind.VAD)
         val resolved = modelManager.resolveAsrModel(currentMode) ?: return
         if (!vadFile.exists()) return
-        asrExecutor.execute {
-            ensureModelLoaded(resolved.first, vadFile)
-        }
+        asrExecutor.execute { ensureModelLoaded(resolved.first, vadFile) }
     }
 
     private fun processAudioChunk(dictation: Dictation, samples: FloatArray, count: Int) {
-        if (engineDictation !== dictation) return
-
+        if (engineDictation !== dictation || dictation.cancelled.get()) return
         if (awaitingLid) {
             val n = minOf(count, lidBuffer.size - lidCount)
             samples.copyInto(lidBuffer, lidCount, 0, n)
@@ -2008,16 +2276,13 @@ class TinyAsrImeService : InputMethodService() {
             if (lidCount >= lidNextCheck) checkLanguage(dictation)
             return
         }
-
         if (sessionHandle == 0L) return
         handleEventsJson(dictation, TinyAsrNative.nativeSessionPush(sessionHandle, samples, count))
     }
 
-    /** Decide the language only once enough SPEECH (not just audio) has been heard. */
     private fun checkLanguage(dictation: Dictation) {
         val measured = TinyAsrNative.nativeSpeechSamples(lidHandle, lidBuffer, lidCount)
         val speech = if (measured >= 0) measured else lidCount
-
         if (speech >= LID_MIN_SPEECH || (speech > 0 && lidCount >= LID_MAX_WAIT)) {
             startSessionFromLidBuffer(dictation)
             return
@@ -2042,23 +2307,13 @@ class TinyAsrImeService : InputMethodService() {
             }
         }
         if (startSessionInternal(detected)) {
-            handleEventsJson(
-                dictation,
-                TinyAsrNative.nativeSessionPush(sessionHandle, buffered, buffered.size)
-            )
+            handleEventsJson(dictation, TinyAsrNative.nativeSessionPush(sessionHandle, buffered, buffered.size))
         }
     }
 
-    private fun applyGlossaryIfActive(text: String): String {
-        if (text.isEmpty()) return text
-        return if (glossaryStore.isEnabled()) {
-            glossaryStore.apply(text)
-        } else {
-            text
-        }
-    }
+    private fun applyGlossaryIfActive(text: String): String =
+        if (text.isEmpty() || !glossaryStore.isEnabled()) text else glossaryStore.apply(text)
 
-    /** Main thread delivery, dropped if the user has moved to another editor. */
     private fun deliver(dictation: Dictation, action: (InputConnection) -> Unit) {
         mainHandler.post {
             if (dictation.editorGeneration != editorGeneration) return@post
@@ -2109,18 +2364,14 @@ class TinyAsrImeService : InputMethodService() {
             val t = w.optString("text", "")
             if (t.isEmpty()) continue
             val join = w.optBoolean("join", false)
-            if (sb.isNotEmpty() && !join && !t.startsWith(" ")) {
-                sb.append(' ')
-            }
+            if (sb.isNotEmpty() && !join && !t.startsWith(" ")) sb.append(' ')
             sb.append(t)
         }
         return sb.toString().trim()
     }
 
     private fun ensureModelLoaded(asrFile: File, vadFile: File): Boolean {
-        if (modelHandle != 0L && loadedModelPath == asrFile.absolutePath) {
-            return true
-        }
+        if (modelHandle != 0L && loadedModelPath == asrFile.absolutePath) return true
         freeSessionInternal()
         freeModelInternal()
         TinyAsrNative.nativePinToBigCores()
@@ -2174,39 +2425,6 @@ class TinyAsrImeService : InputMethodService() {
         }
     }
 
-    private fun handleBackspace() {
-        val ic = currentInputConnection ?: return
-        val selected = ic.getSelectedText(0)
-        if (!selected.isNullOrEmpty()) {
-            ic.commitText("", 1)
-        } else {
-            val before = ic.getTextBeforeCursor(4, 0)?.toString()
-            if (!before.isNullOrEmpty()) {
-                val cp = Character.codePointBefore(before, before.length)
-                ic.deleteSurroundingText(Character.charCount(cp), 0)
-            } else {
-                ic.deleteSurroundingText(1, 0)
-            }
-        }
-        hasComposingText = false
-        updateSuggestions()
-    }
-
-    private fun handleEnter() {
-        val ic = currentInputConnection ?: return
-        val info = currentInputEditorInfo
-        val action = (info?.imeOptions ?: 0) and EditorInfo.IME_MASK_ACTION
-        val isMultiLine = ((info?.inputType ?: 0) and EditorInfo.TYPE_TEXT_FLAG_MULTI_LINE) != 0
-        if (!isMultiLine && action != EditorInfo.IME_ACTION_NONE && action != EditorInfo.IME_ACTION_UNSPECIFIED) {
-            ic.performEditorAction(action)
-        } else {
-            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
-            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
-        }
-        hasComposingText = false
-        updateSuggestions()
-    }
-
     private fun switchToPreviousKeyboard() {
         val switched = try {
             Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && switchToPreviousInputMethod()
@@ -2231,8 +2449,8 @@ class TinyAsrImeService : InputMethodService() {
             PackageManager.PERMISSION_GRANTED
 
     private companion object {
-        const val LID_MIN_SPEECH = 24_000 // 1.5 s of speech at 16 kHz
-        const val LID_MAX_WAIT = 64_000 // decide on less speech after 4 s of audio
+        const val LID_MIN_SPEECH = 24_000
+        const val LID_MAX_WAIT = 64_000
         const val LID_CHECK_STEP = 8_000
         const val LID_KEEP_SILENCE = 16_000
         const val LID_BUFFER_CAPACITY = 160_000

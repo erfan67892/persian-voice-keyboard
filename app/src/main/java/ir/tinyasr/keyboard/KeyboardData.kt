@@ -4,23 +4,24 @@ import android.graphics.Color
 import kotlin.math.pow
 import kotlin.math.roundToInt
 
-/** A single character key with optional long-press/shift alternate character. */
+/** A single character key with optional long-press alternate character. */
 data class KeySpec(val main: String, val alt: String? = null)
 
-/** Resolved color set for rendering the keyboard. */
+/** High-contrast color palette for the minimal keyboard. */
 data class ThemeColors(
     val bg: Int,
+    val bar: Int,
     val key: Int,
+    val keyInk: Int,
     val special: Int,
-    val accent: Int
-)
-
-/** Preset theme pair with light and dark variants matching Gboard_Keyboard_Fa_En.html. */
-data class KbThemePreset(
-    val id: String,
-    val nameFa: String,
-    val light: ThemeColors,
-    val dark: ThemeColors
+    val specialInk: Int,
+    val hintInk: Int,
+    val divider: Int,
+    val accent: Int,
+    val accentInk: Int,
+    val danger: Int,
+    val dangerBg: Int,
+    val dangerInk: Int
 )
 
 data class EmojiCategory(
@@ -31,9 +32,43 @@ data class EmojiCategory(
 
 object KeyboardData {
 
-    val faNumbers: List<String> = listOf("۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹", "۰")
+    const val ZWNJ = "\u200C"
 
-    // Visual left-to-right order exactly as the reference screenshot.
+    val lightTheme = ThemeColors(
+        bg = Color.parseColor("#ECEEF1"),
+        bar = Color.parseColor("#E2E5E9"),
+        key = Color.parseColor("#FFFFFF"),
+        keyInk = Color.parseColor("#1B1C1E"),
+        special = Color.parseColor("#D5DAE2"),
+        specialInk = Color.parseColor("#1B1C1E"),
+        hintInk = Color.parseColor("#5F6368"),
+        divider = Color.parseColor("#C7CDD6"),
+        accent = Color.parseColor("#1D72B8"),
+        accentInk = Color.WHITE,
+        danger = Color.parseColor("#D93025"),
+        dangerBg = Color.parseColor("#FCE8E6"),
+        dangerInk = Color.parseColor("#A50E0E")
+    )
+
+    val darkTheme = ThemeColors(
+        bg = Color.parseColor("#121417"),
+        bar = Color.parseColor("#1B1F24"),
+        key = Color.parseColor("#23282E"),
+        keyInk = Color.parseColor("#F1F3F5"),
+        special = Color.parseColor("#2F3640"),
+        specialInk = Color.parseColor("#E4E7EB"),
+        hintInk = Color.parseColor("#9AA0A6"),
+        divider = Color.parseColor("#38404B"),
+        accent = Color.parseColor("#2AABEE"),
+        accentInk = Color.parseColor("#0B1620"),
+        danger = Color.parseColor("#EF4444"),
+        dangerBg = Color.parseColor("#3B1C1C"),
+        dangerInk = Color.parseColor("#FCA5A5")
+    )
+
+    val faNumbers: List<String> = listOf("۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹", "۰")
+    val enNumbers: List<String> = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
+
     val faLetters: List<List<KeySpec>> = listOf(
         listOf(
             KeySpec("ض"), KeySpec("ص"), KeySpec("ث"), KeySpec("ق"), KeySpec("ف"),
@@ -41,7 +76,7 @@ object KeyboardData {
         ),
         listOf(
             KeySpec("ش"), KeySpec("س"), KeySpec("ی", "ئ"), KeySpec("ب"), KeySpec("ل"),
-            KeySpec("ا", "آ"), KeySpec("ت"), KeySpec("ن"), KeySpec("م"), KeySpec("ک"), KeySpec("گ")
+            KeySpec("ا", "آ"), KeySpec("ت"), KeySpec("ن"), KeySpec("م"), KeySpec("ک", "ك"), KeySpec("گ")
         ),
         listOf(
             KeySpec("ظ"), KeySpec("ط"), KeySpec("ژ"), KeySpec("ز"), KeySpec("ر"),
@@ -49,135 +84,53 @@ object KeyboardData {
         )
     )
 
-    val enNumbers: List<String> = listOf("1", "2", "3", "4", "5", "6", "7", "8", "9", "0")
-
     val enLetters: List<List<KeySpec>> = listOf(
         listOf("q", "w", "e", "r", "t", "y", "u", "i", "o", "p").map { KeySpec(it) },
         listOf("a", "s", "d", "f", "g", "h", "j", "k", "l").map { KeySpec(it) },
         listOf("z", "x", "c", "v", "b", "n", "m").map { KeySpec(it) }
     )
 
+    // Symbols panel now includes a number row at the top + direct ZWNJ key for Persian
     val faSymbols: List<List<String>> = listOf(
+        faNumbers,
         listOf("-", "/", ":", "؛", "(", ")", "٪", "&", "@", "\""),
         listOf(".", "،", "؟", "!", "'", "«", "»", "ـ", "#", "*"),
-        listOf("\u0670", "\u0651", "\u064B", "\u064F", "\u0650", "\u064E", "\u0652")
+        listOf("‌", "\u0670", "\u0651", "\u064B", "\u064F", "\u0650", "\u064E", "\u0652")
     )
 
     val enSymbols: List<List<String>> = listOf(
+        enNumbers,
         listOf("-", "/", ":", ";", "(", ")", "$", "&", "@", "\""),
         listOf(".", ",", "?", "!", "'", "*", "+", "=", "[", "]"),
         listOf("#", "~", "`", "|", "\\", "<", ">")
     )
 
-    val faDefaults: List<String> = listOf("سلام", "ممنون", "لطفاً")
-    val enDefaults: List<String> = listOf("Hello", "Thanks", "Please")
+    /** Spatial neighbor map for weighting SymSpell typo corrections. */
+    val faNeighbors: Map<Char, Set<Char>> by lazy { buildNeighborMap(faLetters) }
+    val enNeighbors: Map<Char, Set<Char>> by lazy { buildNeighborMap(enLetters) }
 
-    val faWords: List<String> = listOf(
-        "سلام", "ممنون", "لطفا", "لطفاً", "خداحافظ", "صبح", "بخیر", "شب", "بخیر",
-        "خوبی", "خوبم", "چطوری", "امروز", "فردا", "دیروز", "الان", "بعدا", "بعداً",
-        "حتما", "حتماً", "شاید", "بله", "نه", "آره", "باشه", "چشم", "قربانت",
-        "دوست", "دارم", "دلتنگم", "تبریک", "تولد", "مبارک", "موفق", "باشی", "خسته",
-        "نباشی", "نوش", "جان", "بفرمایید", "ببخشید", "معذرت", "میخوام", "می‌خوام",
-        "نمی‌خوام", "می‌تونم", "نمی‌تونم", "میرم", "می‌رم", "میام", "می‌آیم",
-        "رسیدم", "کجایی", "خونه", "خانه", "کار", "دانشگاه", "مدرسه", "کتاب", "غذا",
-        "چای", "قهوه", "آب", "هوا", "بارون", "باران", "برف", "آفتاب", "زیبا", "قشنگ",
-        "عالی", "فوق‌العاده", "بد", "نیست", "خیلی", "کم", "زیاد", "همیشه", "هرگز",
-        "گاهی", "وقت", "زمان", "ساعت", "دقیقه", "هفته", "ماه", "سال", "شنبه",
-        "یکشنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنجشنبه", "جمعه", "تهران",
-        "ایران", "فارسی", "انگلیسی", "پیام", "زنگ", "تماس", "عکس", "فیلم", "موسیقی",
-        "آهنگ", "برنامه", "قرار", "ملاقات", "جلسه", "خرید", "بازار", "قیمت", "پول",
-        "کارت", "بانک", "آدرس", "خیابان", "میدان", "شهر", "روستا", "سفر", "مسافرت",
-        "ماشین", "قطار", "هواپیما", "هتل", "رزرو", "بلیط", "خبر", "مهم", "فوری",
-        "لطفا", "جواب", "بده", "منتظرم", "دیر", "شد", "زود", "بیا", "مراقب", "خودت",
-        "باش", "سلامت", "باشی", "خوش", "بگذره"
-    ).distinct()
-
-    val enWords: List<String> = listOf(
-        "hello", "thanks", "thank", "please", "sorry", "welcome", "goodbye", "morning",
-        "night", "today", "tomorrow", "yesterday", "now", "later", "maybe", "yes", "no",
-        "okay", "sure", "great", "good", "bad", "beautiful", "happy", "birthday",
-        "congratulations", "love", "miss", "you", "friend", "family", "home", "work",
-        "school", "book", "food", "water", "coffee", "tea", "weather", "rain", "sun",
-        "time", "week", "month", "year", "monday", "tuesday", "wednesday", "thursday",
-        "friday", "saturday", "sunday", "message", "call", "photo", "music", "program",
-        "meeting", "buy", "market", "price", "money", "card", "bank", "address", "street",
-        "city", "travel", "car", "train", "plane", "hotel", "ticket", "news", "important",
-        "urgent", "answer", "waiting", "careful", "health", "enjoy", "wonderful", "amazing",
-        "awesome", "perfect", "really", "very", "much", "little", "always", "never",
-        "sometimes", "people", "thing", "way", "day", "man", "world", "life", "hand",
-        "part", "child", "eye", "woman", "place", "case", "point", "government", "company",
-        "system", "number", "mother", "father", "brother", "sister"
-    ).distinct()
-
-    private fun tc(bg: String, key: String, special: String, accent: String) = ThemeColors(
-        bg = Color.parseColor(bg),
-        key = Color.parseColor(key),
-        special = Color.parseColor(special),
-        accent = Color.parseColor(accent)
-    )
-
-    val presets: List<KbThemePreset> = listOf(
-        KbThemePreset(
-            id = "eboard",
-            nameFa = "Eboard",
-            light = tc("#1e1e1e", "#1e1e1e", "#7a7a7a", "#0b4f6c"),
-            dark = tc("#1e1e1e", "#1e1e1e", "#7a7a7a", "#0b4f6c")
-        ),
-        KbThemePreset(
-            id = "purple",
-            nameFa = "بنفش",
-            light = tc("#efe9f7", "#fffbff", "#e3d9f2", "#6750a4"),
-            dark = tc("#27222f", "#322c3d", "#241f30", "#cfbcff")
-        ),
-        KbThemePreset(
-            id = "blue",
-            nameFa = "آبی",
-            light = tc("#e3ecfa", "#ffffff", "#c9dcf5", "#2f5fb3"),
-            dark = tc("#1c2738", "#2a3a52", "#16202f", "#a8c7fa")
-        ),
-        KbThemePreset(
-            id = "green",
-            nameFa = "سبز",
-            light = tc("#e2f2e4", "#ffffff", "#c4e6c9", "#2e7d32"),
-            dark = tc("#1d2b20", "#2c4032", "#16241a", "#a5d6a7")
-        ),
-        KbThemePreset(
-            id = "pink",
-            nameFa = "صورتی",
-            light = tc("#fde7f1", "#ffffff", "#f8c9dd", "#c2185b"),
-            dark = tc("#33202a", "#472f3c", "#2a1a22", "#f8bbd0")
-        ),
-        KbThemePreset(
-            id = "peach",
-            nameFa = "نارنجی",
-            light = tc("#fdeadd", "#fffaf5", "#f9d3b3", "#c75b12"),
-            dark = tc("#33241a", "#473325", "#2a1d14", "#ffcc9e")
-        ),
-        KbThemePreset(
-            id = "teal",
-            nameFa = "فیروزه‌ای",
-            light = tc("#dcf2f0", "#ffffff", "#b8e2de", "#00796b"),
-            dark = tc("#17302d", "#244540", "#122622", "#80cbc4")
-        ),
-        KbThemePreset(
-            id = "gray",
-            nameFa = "خاکستری",
-            light = tc("#e8e8ea", "#ffffff", "#d4d4d8", "#52525b"),
-            dark = tc("#26262a", "#35353b", "#1d1d21", "#d4d4d8")
-        ),
-        KbThemePreset(
-            id = "black",
-            nameFa = "مشکی",
-            light = tc("#171717", "#2b2b2b", "#0d0d0d", "#f5f5f5"),
-            dark = tc("#101010", "#262626", "#050505", "#f5f5f5")
-        ),
-        KbThemePreset(
-            id = "white",
-            nameFa = "سفید",
-            light = tc("#fafafa", "#ffffff", "#ececf0", "#3f3f46"),
-            dark = tc("#e8e8e8", "#ffffff", "#d6d6da", "#27272a")
-        )
-    )
+    private fun buildNeighborMap(rows: List<List<KeySpec>>): Map<Char, Set<Char>> {
+        val map = mutableMapOf<Char, MutableSet<Char>>()
+        for (r in rows.indices) {
+            val row = rows[r]
+            for (c in row.indices) {
+                val ch = row[c].main[0]
+                val set = map.getOrPut(ch) { mutableSetOf() }
+                for (dr in -1..1) {
+                    val nr = r + dr
+                    if (nr !in rows.indices) continue
+                    for (dc in -1..1) {
+                        if (dr == 0 && dc == 0) continue
+                        val nc = c + dc
+                        if (nc in rows[nr].indices) {
+                            set.add(rows[nr][nc].main[0])
+                        }
+                    }
+                }
+            }
+        }
+        return map
+    }
 
     val emojiCategories: List<EmojiCategory> = listOf(
         EmojiCategory(
@@ -243,7 +196,6 @@ object KeyboardData {
         )
     )
 
-    /** Relative luminance matching Gboard_Keyboard_Fa_En.html formula. */
     fun relativeLuminance(color: Int): Double {
         fun channel(v: Int): Double {
             val s = v / 255.0
@@ -254,19 +206,8 @@ object KeyboardData {
             0.0722 * channel(Color.blue(color))
     }
 
-    /** Returns dark ink (#211d2b) for light surfaces, white for dark surfaces. */
     fun inkFor(bgColor: Int): Int =
-        if (relativeLuminance(bgColor) > 0.35) Color.parseColor("#211d2b") else Color.WHITE
-
-    fun scaleColor(color: Int, factor: Double): Int {
-        val r = (Color.red(color) * factor).roundToInt().coerceIn(0, 255)
-        val g = (Color.green(color) * factor).roundToInt().coerceIn(0, 255)
-        val b = (Color.blue(color) * factor).roundToInt().coerceIn(0, 255)
-        return Color.rgb(r, g, b)
-    }
-
-    fun withAlpha(color: Int, alpha: Int): Int =
-        Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
+        if (relativeLuminance(bgColor) > 0.35) Color.parseColor("#1B1C1E") else Color.WHITE
 
     fun blend(colorA: Int, colorB: Int, ratioB: Float): Int {
         val rB = ratioB.coerceIn(0f, 1f)
@@ -278,24 +219,6 @@ object KeyboardData {
         )
     }
 
-    fun suggestionsFor(prefix: String, lang: String): List<String> {
-        val words = if (lang == "fa") faWords else enWords
-        val defaults = if (lang == "fa") faDefaults else enDefaults
-        if (prefix.isBlank()) return defaults
-        val lower = prefix.lowercase()
-        val starts = words.filter {
-            val w = it.lowercase()
-            w.startsWith(lower) && w != lower
-        }
-        val contains = words.filter {
-            val w = it.lowercase()
-            !w.startsWith(lower) && w.contains(lower) && w != lower
-        }
-        val result = (starts + contains).take(3).toMutableList()
-        for (d in defaults) {
-            if (result.size >= 3) break
-            if (!result.contains(d)) result.add(d)
-        }
-        return result.take(3)
-    }
+    fun withAlpha(color: Int, alpha: Int): Int =
+        Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
 }

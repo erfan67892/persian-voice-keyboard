@@ -8,6 +8,9 @@ import org.json.JSONObject
  * Loads bundled built-in glossary rules from assets/default_glossary.json,
  * merges user custom rules and toggle preferences from SharedPreferences,
  * and caches a compiled GlossaryEngine instance for low-latency dictation.
+ *
+ * Disabled by default so ordinary Persian dictation (e.g. "زیپ کیفم", "اندروید")
+ * is never unexpectedly rewritten unless the user opts in.
  */
 class GlossaryStore(private val context: Context) {
 
@@ -19,7 +22,7 @@ class GlossaryStore(private val context: Context) {
     val builtInMedical: List<GlossaryRule> by lazy { loadBuiltInCategory("medical") }
     val builtInTech: List<GlossaryRule> by lazy { loadBuiltInCategory("tech") }
 
-    fun isEnabled(): Boolean = prefs.getBoolean(KEY_ENABLED, true)
+    fun isEnabled(): Boolean = prefs.getBoolean(KEY_ENABLED, false)
 
     fun setEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_ENABLED, enabled).apply()
@@ -33,7 +36,7 @@ class GlossaryStore(private val context: Context) {
         invalidateCache()
     }
 
-    fun isTechEnabled(): Boolean = prefs.getBoolean(KEY_TECH_ENABLED, true)
+    fun isTechEnabled(): Boolean = prefs.getBoolean(KEY_TECH_ENABLED, false)
 
     fun setTechEnabled(enabled: Boolean) {
         prefs.edit().putBoolean(KEY_TECH_ENABLED, enabled).apply()
@@ -86,9 +89,9 @@ class GlossaryStore(private val context: Context) {
 
     fun resetToDefaults() {
         prefs.edit()
-            .putBoolean(KEY_ENABLED, true)
+            .putBoolean(KEY_ENABLED, false)
             .putBoolean(KEY_MEDICAL_ENABLED, true)
-            .putBoolean(KEY_TECH_ENABLED, true)
+            .putBoolean(KEY_TECH_ENABLED, false)
             .putString(KEY_CUSTOM_RULES, "[]")
             .apply()
         invalidateCache()
@@ -152,9 +155,9 @@ class GlossaryStore(private val context: Context) {
     companion object {
         private const val ASSET_FILE = "default_glossary.json"
         private const val PREFS_NAME = "tinyasr_glossary_prefs"
-        private const val KEY_ENABLED = "glossary_enabled"
+        private const val KEY_ENABLED = "glossary_enabled_v2"
         private const val KEY_MEDICAL_ENABLED = "glossary_medical_enabled"
-        private const val KEY_TECH_ENABLED = "glossary_tech_enabled"
+        private const val KEY_TECH_ENABLED = "glossary_tech_enabled_v2"
         private const val KEY_CUSTOM_RULES = "glossary_custom_rules"
     }
 }

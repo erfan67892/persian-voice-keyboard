@@ -10,3 +10,8 @@
 ## Silero VAD
 - Used for voice activity detection (`silero_vad.onnx`).
 - License: **MIT License**.
+
+## FrequencyWords (word suggestion dictionaries)
+- Source: https://github.com/hermitdave/FrequencyWords (2018 OpenSubtitles Persian & English 50k lists, cleaned and normalized).
+- License: **Creative Commons Attribution-ShareAlike 4.0 International (CC BY-SA 4.0)**.
+- Files included: `app/src/main/assets/fa_words.tsv` and `app/src/main/assets/en_words.tsv`.

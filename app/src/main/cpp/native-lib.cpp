@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -60,9 +61,11 @@ bool read_file_bytes(const char *path, std::vector<uint8_t> &out) {
     return static_cast<bool>(ifs.read(reinterpret_cast<char *>(out.data()), size));
 }
 
+static std::mutex g_error_mutex;
 static std::string g_last_error;
 
 void set_last_error(const char *msg) {
+    std::lock_guard<std::mutex> lock(g_error_mutex);
     g_last_error = (msg != nullptr) ? msg : "";
 }
 
@@ -77,6 +80,7 @@ Java_ir_tinyasr_keyboard_TinyAsrNative_nativeVersion(JNIEnv *, jobject) {
 
 JNIEXPORT jstring JNICALL
 Java_ir_tinyasr_keyboard_TinyAsrNative_nativeGetLastError(JNIEnv *env, jobject) {
+    std::lock_guard<std::mutex> lock(g_error_mutex);
     return env->NewStringUTF(g_last_error.c_str());
 }
 
@@ -325,7 +329,7 @@ Java_ir_tinyasr_keyboard_TinyAsrNative_nativeDetectLanguage(
     jint length,
     jstring candidatesJ
 ) {
-    if (lidHandle == 0 || pcmJ == nullptr || length <= 0) {
+    if (lidHandle == 0 || pcmJ == nullptr || length <= 0 || length > env->GetArrayLength(pcmJ)) {
         return env->NewStringUTF("");
     }
 

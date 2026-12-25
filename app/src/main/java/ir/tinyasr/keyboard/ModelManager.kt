@@ -21,11 +21,11 @@ enum class VoiceMode(val prefValue: String) {
     }
 }
 
-enum class ModelKind(val targetFileName: String, val displayName: String) {
-    FA("fa.tzf", "مدل فارسی (fa.tzf)"),
-    EN_FA("en-fa.tzf", "مدل دوزبانه (en-fa.tzf)"),
-    VAD("silero_vad.onnx", "تشخیص گفتار (silero_vad.onnx)"),
-    LID("tinylid.bin", "تشخیص خودکار زبان (tinylid.bin)")
+enum class ModelKind(val targetFileName: String, val displayName: String, val minValidBytes: Long) {
+    FA("fa.tzf", "مدل فارسی (fa.tzf)", 1_000_000L),
+    EN_FA("en-fa.tzf", "مدل دوزبانه (en-fa.tzf)", 1_000_000L),
+    VAD("silero_vad.onnx", "تشخیص گفتار (silero_vad.onnx)", 100_000L),
+    LID("tinylid.bin", "تشخیص خودکار زبان (tinylid.bin)", 100_000L)
 }
 
 data class ModelStatus(
@@ -42,9 +42,8 @@ data class ModelStatus(
 
 /**
  * Manages offline TinyASR model files in app internal storage (files/models/).
- * TinyASR C API expects uncompressed .tzf, .onnx, and .bin files; this manager
- * transparently decompresses .gz archives selected via Storage Access Framework
- * or pushed via ADB into Android/data/ir.tinyasr.keyboard/files/models/.
+ * Validates temporary decompressed files before atomically replacing existing models
+ * so importing a corrupt or wrong file never destroys a working installation.
  */
 class ModelManager(private val context: Context) {
 
@@ -63,15 +62,14 @@ class ModelManager(private val context: Context) {
             if (!f.isFile) continue
             val kind = classifyFileName(f.name) ?: continue
             val dest = getFile(kind)
-            if (dest.exists() && dest.length() > 0 && dest.lastModified() >= f.lastModified()) continue
+            if (dest.exists() && dest.length() >= kind.minValidBytes && dest.lastModified() >= f.lastModified()) continue
             val isGz = f.name.lowercase().endsWith(".gz")
             try {
                 FileInputStream(f).use { input ->
-                    writeStreamAtomically(input, dest, isGz)
+                    writeStreamAtomically(input, dest, isGz, kind)
                 }
                 imported++
             } catch (e: Exception) {
-                // A truncated or half-pushed file must not crash the app; the next scan retries it.
                 Log.w("ModelManager", "Could not import ${f.name}", e)
             }
         }
@@ -99,23 +97,27 @@ class ModelManager(private val context: Context) {
 
     fun isReady(kind: ModelKind): Boolean {
         val f = getFile(kind)
-        return f.exists() && f.length() > 1024L
+        return f.exists() && f.length() >= kind.minValidBytes
     }
 
     fun resolveAsrModel(mode: VoiceMode): Pair<File, String>? {
         val faFile = getFile(ModelKind.FA)
         val enFaFile = getFile(ModelKind.EN_FA)
+        val faOk = faFile.exists() && faFile.length() >= ModelKind.FA.minValidBytes
+        val enFaOk = enFaFile.exists() && enFaFile.length() >= ModelKind.EN_FA.minValidBytes
         return when (mode) {
             VoiceMode.FA -> {
                 when {
-                    faFile.exists() && faFile.length() > 1024L -> faFile to "fa"
-                    enFaFile.exists() && enFaFile.length() > 1024L -> enFaFile to "fa"
+                    faOk -> faFile to "fa"
+                    enFaOk -> enFaFile to "fa"
                     else -> null
                 }
             }
             VoiceMode.EN_FA -> {
                 when {
-                    enFaFile.exists() && enFaFile.length() > 1024L -> enFaFile to getBilingualLang()
+                    enFaOk -> enFaFile to getBilingualLang()
+                    // Graceful fallback: never show "model missing" when Persian model is ready
+                    faOk -> faFile to "fa"
                     else -> null
                 }
             }
@@ -129,7 +131,6 @@ class ModelManager(private val context: Context) {
         prefs.edit().putString(KEY_MODE, mode.prefValue).apply()
     }
 
-    /** When EN+FA mode is selected without tinylid.bin, tracks whether user wants "fa" or "en". */
     fun getBilingualLang(): String =
         prefs.getString(KEY_BILINGUAL_LANG, "fa") ?: "fa"
 
@@ -138,26 +139,22 @@ class ModelManager(private val context: Context) {
         prefs.edit().putString(KEY_BILINGUAL_LANG, normalized).apply()
     }
 
-    /**
-     * Imports a user-selected file (either compressed .gz or uncompressed) into internal storage.
-     * Automatically detects the model kind from the filename if [expectedKind] is null.
-     */
     fun importFromUri(uri: Uri, expectedKind: ModelKind? = null): Result<ModelKind> {
         return runCatching {
             val fileName = queryDisplayName(uri) ?: error("نام فایل قابل خواندن نیست")
             val kind = expectedKind ?: classifyFileName(fileName)
                 ?: error("نوع فایل شناسایی نشد: $fileName")
+            val detectedKind = classifyFileName(fileName)
+            if (expectedKind != null && detectedKind != null && detectedKind != expectedKind) {
+                error("این فایل مربوط به «${detectedKind.displayName}» است، نه «${expectedKind.displayName}»")
+            }
             val isGzipped = fileName.lowercase().endsWith(".gz")
             val dest = getFile(kind)
 
             context.contentResolver.openInputStream(uri)?.use { input ->
-                writeStreamAtomically(input, dest, isGzipped)
+                writeStreamAtomically(input, dest, isGzipped, kind)
             } ?: error("باز کردن فایل ناموفق بود")
 
-            if (!dest.exists() || dest.length() < 1024L) {
-                dest.delete()
-                error("فایل خروجی خالی یا ناقص است")
-            }
             kind
         }
     }
@@ -167,11 +164,35 @@ class ModelManager(private val context: Context) {
         return if (f.exists()) f.delete() else true
     }
 
-    private fun writeStreamAtomically(rawInput: java.io.InputStream, dest: File, isGzip: Boolean) = synchronized(FILE_LOCK) {
+    private fun writeStreamAtomically(
+        rawInput: java.io.InputStream,
+        dest: File,
+        isGzip: Boolean,
+        kind: ModelKind
+    ) = synchronized(FILE_LOCK) {
         val tmp = File(dest.parentFile, "${dest.name}.tmp")
         try {
-            val source = BufferedInputStream(rawInput, 64 * 1024)
-            val stream = if (isGzip) GZIPInputStream(source, 64 * 1024) else source
+            val buffered = BufferedInputStream(rawInput, 64 * 1024)
+            // Peek first 2 bytes to detect accidental gzip or HTML error pages
+            buffered.mark(64)
+            val head = ByteArray(16)
+            val headRead = buffered.read(head)
+            buffered.reset()
+            if (headRead <= 0) error("فایل انتخاب‌شده خالی است")
+
+            val hasGzipMagic = headRead >= 2 &&
+                (head[0].toInt() and 0xFF) == 0x1F &&
+                (head[1].toInt() and 0xFF) == 0x8B
+            val looksLikeHtml = String(head, 0, minOf(headRead, 16), Charsets.ISO_8859_1)
+                .trimStart().let { it.startsWith("<!", true) || it.startsWith("<html", true) }
+            if (looksLikeHtml) {
+                error("فایل انتخاب‌شده یک صفحه وب (HTML) است، نه فایل مدل")
+            }
+            if (isGzip && !hasGzipMagic) {
+                error("فایل فشرده .gz معتبر نیست")
+            }
+
+            val stream = if (isGzip || hasGzipMagic) GZIPInputStream(buffered, 64 * 1024) else buffered
             stream.use { input ->
                 BufferedOutputStream(FileOutputStream(tmp), 64 * 1024).use { output ->
                     val buffer = ByteArray(64 * 1024)
@@ -183,10 +204,22 @@ class ModelManager(private val context: Context) {
                     output.flush()
                 }
             }
-            // rename() replaces dest atomically, so the old model stays usable until this succeeds.
+
+            validateTempFile(tmp, kind)
+
+            // Replace dest only after full validation succeeds.
             if (!tmp.renameTo(dest)) {
-                tmp.copyTo(dest, overwrite = true)
-                tmp.delete()
+                val backup = File(dest.parentFile, "${dest.name}.bak")
+                if (dest.exists()) dest.renameTo(backup)
+                try {
+                    tmp.copyTo(dest, overwrite = true)
+                    backup.delete()
+                } catch (e: Exception) {
+                    if (backup.exists()) backup.renameTo(dest)
+                    throw e
+                } finally {
+                    tmp.delete()
+                }
             }
         } catch (e: Exception) {
             tmp.delete()
@@ -194,11 +227,35 @@ class ModelManager(private val context: Context) {
         }
     }
 
+    private fun validateTempFile(tmp: File, kind: ModelKind) {
+        if (!tmp.exists() || tmp.length() < kind.minValidBytes) {
+            error("حجم فایل مدل نامعتبر یا ناقص است (${tmp.length() / 1024} KB)")
+        }
+        FileInputStream(tmp).use { fis ->
+            val magic = ByteArray(16)
+            val n = fis.read(magic)
+            if (n < 4) error("ساختار فایل مدل نامعتبر است")
+            val textPrefix = String(magic, 0, n, Charsets.ISO_8859_1).trimStart()
+            if (textPrefix.startsWith("<!", true) || textPrefix.startsWith("<html", true)) {
+                error("محتوای فایل نامعتبر است (HTML)")
+            }
+            val isStillGzip = (magic[0].toInt() and 0xFF) == 0x1F && (magic[1].toInt() and 0xFF) == 0x8B
+            if (isStillGzip) {
+                error("فایل پس از استخراج هنوز فشرده است")
+            }
+            val isZip = magic[0] == 'P'.code.toByte() && magic[1] == 'K'.code.toByte()
+            if (isZip) {
+                error("فایل انتخاب‌شده یک آرشیو ZIP است، نه فایل مدل")
+            }
+        }
+    }
+
     private fun classifyFileName(name: String): ModelKind? {
         val lower = name.lowercase()
         return when {
             lower.contains("en-fa") && (lower.endsWith(".tzf") || lower.endsWith(".tzf.gz")) -> ModelKind.EN_FA
-            (lower == "fa.tzf" || lower == "fa.tzf.gz" || lower.endsWith("/fa.tzf.gz") || lower.startsWith("fa.") && lower.contains("tzf")) -> ModelKind.FA
+            (lower == "fa.tzf" || lower == "fa.tzf.gz" || lower.endsWith("/fa.tzf.gz") ||
+                (lower.startsWith("fa.") && lower.contains("tzf"))) -> ModelKind.FA
             lower.contains("silero") || lower.endsWith(".onnx") || lower.endsWith(".onnx.gz") -> ModelKind.VAD
             lower.contains("tinylid") || lower.endsWith(".bin") || lower.endsWith(".bin.gz") -> ModelKind.LID
             else -> null

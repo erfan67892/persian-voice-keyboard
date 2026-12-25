@@ -16,6 +16,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.button.MaterialButton
@@ -30,9 +31,13 @@ class SettingsActivity : AppCompatActivity() {
 
     private lateinit var modelManager: ModelManager
     private lateinit var glossaryStore: GlossaryStore
+    private lateinit var kbPrefs: KeyboardPrefs
     private var pendingKind: ModelKind? = null
+    private var suppressSwitchCallbacks = false
 
     private lateinit var txtMicStatus: TextView
+    private lateinit var txtEnableStatus: TextView
+    private lateinit var txtSelectStatus: TextView
     private lateinit var txtFaStatus: TextView
     private lateinit var txtEnFaStatus: TextView
     private lateinit var txtVadStatus: TextView
@@ -46,6 +51,10 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var txtGlossarySummary: TextView
     private lateinit var containerCustomRules: LinearLayout
 
+    private lateinit var btnThemeSystem: MaterialButton
+    private lateinit var btnThemeLight: MaterialButton
+    private lateinit var btnThemeDark: MaterialButton
+
     private val micPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -54,7 +63,7 @@ class SettingsActivity : AppCompatActivity() {
         } else {
             Toast.makeText(this, getString(R.string.toast_mic_denied), Toast.LENGTH_LONG).show()
         }
-        refreshStatus()
+        refreshSetupSteps()
     }
 
     private val openModelLauncher = registerForActivityResult(
@@ -70,6 +79,8 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        kbPrefs = KeyboardPrefs(this)
+        applyNightMode(kbPrefs.themeMode)
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_settings)
 
@@ -77,6 +88,8 @@ class SettingsActivity : AppCompatActivity() {
         glossaryStore = GlossaryStore(this)
 
         txtMicStatus = findViewById(R.id.txt_mic_status)
+        txtEnableStatus = findViewById(R.id.txt_enable_status)
+        txtSelectStatus = findViewById(R.id.txt_select_status)
         txtFaStatus = findViewById(R.id.txt_fa_status)
         txtEnFaStatus = findViewById(R.id.txt_en_fa_status)
         txtVadStatus = findViewById(R.id.txt_vad_status)
@@ -90,7 +103,11 @@ class SettingsActivity : AppCompatActivity() {
         txtGlossarySummary = findViewById(R.id.txt_glossary_summary)
         containerCustomRules = findViewById(R.id.container_custom_rules)
 
-        // Setup buttons
+        btnThemeSystem = findViewById(R.id.btn_theme_system)
+        btnThemeLight = findViewById(R.id.btn_theme_light)
+        btnThemeDark = findViewById(R.id.btn_theme_dark)
+
+        // Setup checklist buttons
         findViewById<MaterialButton>(R.id.btn_grant_mic).setOnClickListener {
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
@@ -102,18 +119,31 @@ class SettingsActivity : AppCompatActivity() {
             imm?.showInputMethodPicker()
         }
 
-        // Glossary controls
+        // Theme selector
+        btnThemeSystem.setOnClickListener { setThemeMode(KeyboardPrefs.THEME_SYSTEM) }
+        btnThemeLight.setOnClickListener { setThemeMode(KeyboardPrefs.THEME_LIGHT) }
+        btnThemeDark.setOnClickListener { setThemeMode(KeyboardPrefs.THEME_DARK) }
+
+        findViewById<MaterialButton>(R.id.btn_clear_user_dict).setOnClickListener {
+            getSharedPreferences("tinyasr_user_dict", MODE_PRIVATE).edit().clear().apply()
+            Toast.makeText(this, R.string.toast_user_dict_cleared, Toast.LENGTH_SHORT).show()
+        }
+
+        // Glossary controls (guarded against programmatic updates in onResume)
         switchMaster.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressSwitchCallbacks) return@setOnCheckedChangeListener
             glossaryStore.setEnabled(isChecked)
             switchMedical.isEnabled = isChecked
             switchTech.isEnabled = isChecked
             refreshGlossarySummary()
         }
         switchMedical.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressSwitchCallbacks) return@setOnCheckedChangeListener
             glossaryStore.setMedicalEnabled(isChecked)
             refreshGlossarySummary()
         }
         switchTech.setOnCheckedChangeListener { _, isChecked ->
+            if (suppressSwitchCallbacks) return@setOnCheckedChangeListener
             glossaryStore.setTechEnabled(isChecked)
             refreshGlossarySummary()
         }
@@ -147,17 +177,89 @@ class SettingsActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        refreshSetupSteps()
+        refreshThemeButtons()
         refreshGlossaryUi()
         refreshStatus()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            // Re-check default IME right after the system picker closes
+            refreshSetupSteps()
+        }
+    }
+
+    private fun setThemeMode(mode: String) {
+        kbPrefs.themeMode = mode
+        refreshThemeButtons()
+        applyNightMode(mode)
+    }
+
+    private fun applyNightMode(mode: String) {
+        val target = when (mode) {
+            KeyboardPrefs.THEME_LIGHT -> AppCompatDelegate.MODE_NIGHT_NO
+            KeyboardPrefs.THEME_DARK -> AppCompatDelegate.MODE_NIGHT_YES
+            else -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+        }
+        if (AppCompatDelegate.getDefaultNightMode() != target) {
+            AppCompatDelegate.setDefaultNightMode(target)
+        }
+    }
+
+    private fun refreshThemeButtons() {
+        val mode = kbPrefs.themeMode
+        val activeColor = ContextCompat.getColor(this, R.color.accent_primary)
+        val inactiveColor = ContextCompat.getColor(this, R.color.settings_text_secondary)
+
+        fun style(btn: MaterialButton, selected: Boolean) {
+            btn.strokeColor = android.content.res.ColorStateList.valueOf(if (selected) activeColor else ContextCompat.getColor(this, R.color.card_stroke))
+            btn.setTextColor(if (selected) activeColor else inactiveColor)
+            btn.strokeWidth = if (selected) (2 * resources.displayMetrics.density).toInt() else (1 * resources.displayMetrics.density).toInt()
+        }
+        style(btnThemeSystem, mode == KeyboardPrefs.THEME_SYSTEM)
+        style(btnThemeLight, mode == KeyboardPrefs.THEME_LIGHT)
+        style(btnThemeDark, mode == KeyboardPrefs.THEME_DARK)
+    }
+
+    private fun refreshSetupSteps() {
+        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        bindStep(txtMicStatus, hasMic)
+
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as? InputMethodManager
+        val isEnabled = imm?.enabledInputMethodList?.any { it.packageName == packageName } == true
+        bindStep(txtEnableStatus, isEnabled)
+
+        val defaultIme = try {
+            Settings.Secure.getString(contentResolver, Settings.Secure.DEFAULT_INPUT_METHOD) ?: ""
+        } catch (_: Exception) {
+            ""
+        }
+        val isSelected = defaultIme.startsWith("$packageName/")
+        bindStep(txtSelectStatus, isSelected)
+    }
+
+    private fun bindStep(view: TextView, ok: Boolean) {
+        view.text = if (ok) getString(R.string.perm_granted) else getString(R.string.perm_missing)
+        view.setTextColor(
+            ContextCompat.getColor(this, if (ok) R.color.status_ok else R.color.status_warn)
+        )
+    }
+
     private fun refreshGlossaryUi() {
-        val master = glossaryStore.isEnabled()
-        switchMaster.isChecked = master
-        switchMedical.isChecked = glossaryStore.isMedicalEnabled()
-        switchTech.isChecked = glossaryStore.isTechEnabled()
-        switchMedical.isEnabled = master
-        switchTech.isEnabled = master
+        suppressSwitchCallbacks = true
+        try {
+            val master = glossaryStore.isEnabled()
+            switchMaster.isChecked = master
+            switchMedical.isChecked = glossaryStore.isMedicalEnabled()
+            switchTech.isChecked = glossaryStore.isTechEnabled()
+            switchMedical.isEnabled = master
+            switchTech.isEnabled = master
+        } finally {
+            suppressSwitchCallbacks = false
+        }
 
         refreshGlossarySummary()
         renderCustomRules()
@@ -327,13 +429,6 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun refreshStatus(showImportedToast: Boolean = false) {
-        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-        txtMicStatus.text = if (hasMic) getString(R.string.perm_granted) else getString(R.string.perm_missing)
-        txtMicStatus.setTextColor(
-            ContextCompat.getColor(this, if (hasMic) R.color.status_ok else R.color.status_warn)
-        )
-
         lifecycleScope.launch {
             val importedCount = withContext(Dispatchers.IO) { modelManager.syncFromExternalDropDir() }
             val status = withContext(Dispatchers.IO) { modelManager.getStatus() }
@@ -372,7 +467,7 @@ class SettingsActivity : AppCompatActivity() {
                 else -> "نصب نشده"
             }
             view.setTextColor(
-                ContextCompat.getColor(this, if (required) R.color.status_warn else R.color.text_secondary)
+                ContextCompat.getColor(this, if (required) R.color.status_warn else R.color.settings_text_secondary)
             )
         }
     }
