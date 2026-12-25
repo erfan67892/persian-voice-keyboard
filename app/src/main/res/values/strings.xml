@@ -1,0 +1,100 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">کیبورد صوتی TinyASR</string>
+    <string name="ime_name">کیبورد صوتی فارسی/انگلیسی (TinyASR)</string>
+    <string name="subtype_fa">فارسی (آفلاین)</string>
+    <string name="subtype_en_fa">فارسی + انگلیسی (آفلاین)</string>
+
+    <string name="mode_fa">FA</string>
+    <string name="mode_en_fa">EN+FA</string>
+    <string name="lang_auto_chip">خودکار</string>
+
+    <string name="status_ready">آماده — برای ضبط ضربه بزنید</string>
+    <string name="status_loading">در حال بارگذاری مدل…</string>
+    <string name="status_listening">در حال گوش دادن…</string>
+    <string name="status_listening_lang">در حال ضبط (%1$s)…</string>
+    <string name="status_detecting_lang">در حال تشخیص زبان…</string>
+    <string name="status_finalizing">در حال نهایی‌سازی متن…</string>
+    <string name="status_need_mic_permission">دسترسی میکروفون داده نشده — تنظیمات باز می‌شود</string>
+    <string name="status_missing_vad">فایل silero_vad.onnx نصب نیست</string>
+    <string name="status_missing_model">مدل صوتی نصب نیست — از تنظیمات وارد کنید</string>
+    <string name="status_load_error">خطای بارگذاری مدل: %1$s</string>
+    <string name="status_session_error">خطای نشست: %1$s</string>
+
+    <string name="key_space">فاصله</string>
+    <string name="cd_mic">شروع یا توقف ضبط صدا</string>
+    <string name="cd_globe">تغییر زبان / کیبورد</string>
+    <string name="cd_settings">تنظیمات</string>
+    <string name="cd_backspace">حذف</string>
+    <string name="cd_enter">تأیید / خط جدید</string>
+    <string name="cd_emoji">ایموجی</string>
+    <string name="cd_keyboard">برگشت به کیبورد</string>
+    <string name="cd_palette">رنگ کیبورد</string>
+    <string name="cd_shift">شیفت</string>
+
+    <string name="label_space_fa">فارسی</string>
+    <string name="label_space_en">English</string>
+    <string name="label_back_to_keyboard">برگشت به کیبورد</string>
+    <string name="theme_picker_title">رنگ کیبورد</string>
+    <string name="theme_presets_label">تم‌های آماده</string>
+    <string name="theme_mode_light">روشن</string>
+    <string name="theme_mode_dark">تیره</string>
+    <string name="theme_height_label">ارتفاع کیبورد</string>
+    <string name="theme_reset">بازنشانی</string>
+    <string name="theme_open_settings">تنظیمات مدل‌ها و واژه‌نامه</string>
+
+    <string name="settings_title">تنظیمات کیبورد صوتی آفلاین</string>
+    <string name="settings_subtitle">مبتنی بر TelegramMessenger/TinyASR — بدون نیاز به اینترنت و بدون مجوز شبکه</string>
+
+    <string name="section_setup">راه‌اندازی اولیه</string>
+    <string name="mic_permission_label">دسترسی میکروفون</string>
+    <string name="perm_granted">فعال</string>
+    <string name="perm_missing">نیاز به تأیید</string>
+    <string name="btn_grant_mic">اعطای دسترسی</string>
+    <string name="btn_enable_ime">فعال‌سازی کیبورد</string>
+    <string name="btn_pick_ime">انتخاب کیبورد</string>
+
+    <string name="section_glossary">واژه‌نامه تبدیل فارسی به انگلیسی</string>
+    <string name="glossary_hint">اصطلاحات پرکاربرد پزشکی و تکنولوژی که به فارسی گفته می‌شوند را به‌صورت آفلاین به شکل انگلیسی درون جمله تبدیل می‌کند.</string>
+    <string name="glossary_master_toggle">فعال‌سازی تبدیل خودکار</string>
+    <string name="glossary_medical_toggle">دسته پزشکی و بالینی</string>
+    <string name="glossary_tech_toggle">دسته تکنولوژی و هوش مصنوعی</string>
+    <string name="glossary_custom_header">قوانین سفارشی شما</string>
+    <string name="glossary_custom_empty">هنوز قانون سفارشی اضافه نشده است.</string>
+    <string name="btn_add_rule">افزودن قانون</string>
+    <string name="btn_view_builtins">مشاهده پیش‌فرض‌ها</string>
+    <string name="btn_reset_glossary">بازنشانی به پیش‌فرض</string>
+    <string name="dialog_add_rule_title">افزودن قانون تبدیل</string>
+    <string name="hint_rule_source">عبارت فارسی (مثال: اسکن قفسه سینه)</string>
+    <string name="hint_rule_target">معادل انگلیسی (مثال: Chest CT)</string>
+    <string name="dialog_builtins_title">قوانین پیش‌فرض واژه‌نامه</string>
+    <string name="dialog_reset_title">بازنشانی واژه‌نامه</string>
+    <string name="dialog_reset_message">تمام قوانین سفارشی حذف شده و تنظیمات دسته‌ها به حالت پیش‌فرض (فعال) برگردانده می‌شود.</string>
+    <string name="btn_save">ذخیره</string>
+    <string name="btn_cancel">انصراف</string>
+    <string name="btn_delete">حذف</string>
+    <string name="btn_close">بستن</string>
+    <string name="toast_rule_added">قانون با موفقیت ذخیره شد</string>
+    <string name="toast_rule_invalid">هر دو فیلد فارسی و انگلیسی باید پر شوند</string>
+    <string name="toast_glossary_reset">واژه‌نامه به حالت پیش‌فرض بازنشانی شد</string>
+
+    <string name="section_models">مدل‌های آفلاین (.tzf.gz / .onnx.gz)</string>
+    <string name="models_hint">فایل‌های فشرده .gz یا بدون فشرده‌سازی را انتخاب کنید؛ برنامه به‌صورت خودکار آن‌ها را استخراج می‌کند.</string>
+    <string name="model_fa_title">فارسی (fa.tzf.gz)</string>
+    <string name="model_en_fa_title">دوزبانه انگلیسی + فارسی (en-fa.tzf.gz)</string>
+    <string name="model_vad_title">تشخیص گفتار (silero_vad.onnx.gz)</string>
+    <string name="model_lid_title">تشخیص خودکار زبان (tinylid.bin.gz)</string>
+    <string name="btn_import">انتخاب فایل</string>
+    <string name="btn_scan_folder">بررسی پوشه ADB</string>
+    <string name="drop_path_label">مسیر انتقال مستقیم با ADB:</string>
+
+    <string name="section_license">مجوز و منابع</string>
+    <string name="license_body">این برنامه و کتابخانه/مدل‌های TinyASR تحت مجوز GPL-3.0-or-later منتشر می‌شوند. تشخیص فعالیت گفتار از Silero VAD (مجوز MIT) استفاده می‌کند. مدل‌های TinyASR عمدتاً روی YODAS v3 (CC BY 3.0) آموزش دیده‌اند.</string>
+
+    <string name="toast_mic_granted">دسترسی میکروفون فعال شد</string>
+    <string name="toast_mic_denied">بدون دسترسی میکروفون ضبط صدا ممکن نیست</string>
+    <string name="toast_import_ok">%1$s با موفقیت وارد شد</string>
+    <string name="toast_import_err">خطا در وارد کردن فایل: %1$s</string>
+    <string name="toast_scan_imported">%1$d فایل جدید از پوشه ADB وارد شد</string>
+    <string name="toast_scan_none">فایل جدیدی در پوشه پیدا نشد</string>
+</resources>
