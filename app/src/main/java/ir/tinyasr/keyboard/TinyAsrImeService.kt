@@ -676,7 +676,7 @@ class TinyAsrImeService : InputMethodService() {
         if (isRecording) return
         try {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-            val clip: ClipData = cm.primaryClip
+            val clip: ClipData? = cm.primaryClip
             if (clip != null && clip.itemCount > 0) {
                 val text = clip.getItemAt(0).coerceToText(this)?.toString()?.trim()
                 if (!text.isNullOrEmpty()) {
