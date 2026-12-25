@@ -516,7 +516,7 @@ class TinyAsrImeService : InputMethodService() {
     }
 
     private fun applyThemeToChrome() {
-        kbContainer?.background = GradientDrawable().apply { setColor(colors.bg) }
+        kbContainer?.background = GradientDrawable().apply { setColor(this@TinyAsrImeService.colors.bg) }
         btnEmojiToggle?.apply {
             setImageResource(if (kbPanel == KbPanel.EMOJI) R.drawable.ic_keyboard else R.drawable.ic_emoji)
             background = makeKeyDrawable(Color.TRANSPARENT, dp(999).toFloat(), isTransparentBase = true)
@@ -831,7 +831,7 @@ class TinyAsrImeService : InputMethodService() {
                 bottomMargin = dp(6)
             }
             background = GradientDrawable().apply {
-                setColor(KeyboardData.withAlpha(colors.key, 102)) // ~40%
+                setColor(KeyboardData.withAlpha(this@TinyAsrImeService.colors.key, 102)) // ~40%
                 cornerRadius = dp(16).toFloat()
             }
             setPadding(dp(4), dp(4), dp(4), dp(4))
@@ -1642,7 +1642,7 @@ class TinyAsrImeService : InputMethodService() {
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
-                setColor(colors.accent)
+                setColor(this@TinyAsrImeService.colors.accent)
                 cornerRadius = dp(12).toFloat()
             }
             setPadding(dp(14), dp(6), dp(14), dp(6))
