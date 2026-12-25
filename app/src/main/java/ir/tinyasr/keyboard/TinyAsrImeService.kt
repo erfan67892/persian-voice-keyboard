@@ -111,6 +111,7 @@ class TinyAsrImeService : InputMethodService() {
 
     private var typingLang: String = "fa"
     private var kbPanel: KbPanel = KbPanel.LETTERS
+    private var symbolsPage2: Boolean = false
     private var shiftState: ShiftState = ShiftState.OFF
     private var emojiCategoryIndex: Int = 0
     private var lastShiftTapMs: Long = 0L
@@ -723,7 +724,7 @@ class TinyAsrImeService : InputMethodService() {
     private fun captureCurrentClip() {
         try {
             val cm = clipboardManager ?: (getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager) ?: return
-            val clip = cm.primaryClip ?: return
+            val clip: ClipData? = cm.primaryClip ?: return
             if (clip.itemCount <= 0) return
             // Respect Android 13+ sensitive clip flag (passwords/OTPs)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -962,42 +963,96 @@ class TinyAsrImeService : InputMethodService() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
+            clipChildren = false
+            clipToPadding = false
         }
 
         val isFa = typingLang == "fa"
-        val rows = if (isFa) KeyboardData.faSymbols else KeyboardData.enSymbols
+        val rows = when {
+            isFa && symbolsPage2 -> KeyboardData.faSymbolsMore
+            isFa -> KeyboardData.faSymbols
+            symbolsPage2 -> KeyboardData.enSymbolsMore
+            else -> KeyboardData.enSymbols
+        }
         val keySizeSp = computeKeyFontSp()
 
         rows.forEachIndexed { rowIdx, symbols ->
-            val r = createKeyRow(if (rowIdx == 0) 0.78f else 1f)
-            if (rowIdx == 3) {
+            val r = createKeyRow(if (rowIdx == 0) 0.80f else 1f)
+            if (rowIdx == 2) {
+                val toggleLabel = if (symbolsPage2) (if (isFa) "؟۳۲۱" else "?123") else "=\\<"
                 r.addView(
                     createSpecialTextKey(
-                        label = if (isFa) "الفبا" else "ABC",
-                        weight = 1.4f,
-                        textSizeSp = keySizeSp - 4f
+                        label = toggleLabel,
+                        weight = 1.35f,
+                        textSizeSp = keySizeSp - 5f
                     ) {
-                        kbPanel = KbPanel.LETTERS
+                        symbolsPage2 = !symbolsPage2
                         rebuildKeyboardPanel()
-                        refreshTopBarMode()
                     }
                 )
             }
             for (sym in symbols) {
                 if (sym == KeyboardData.ZWNJ) {
-                    r.addView(createZwnjSymbolKey(1.2f, keySizeSp - 5f))
+                    r.addView(createZwnjSymbolKey(1f, keySizeSp - 5f))
                 } else {
                     r.addView(createSimpleTextKey(sym, 1f, keySizeSp - 1f))
                 }
             }
-            if (rowIdx == 3) {
-                r.addView(createBackspaceKey(1.4f))
+            if (rowIdx == 2) {
+                r.addView(createBackspaceKey(1.35f))
             }
             col.addView(r)
         }
 
-        col.addView(buildBottomRow(keySizeSp))
+        col.addView(buildSymbolsBottomRow(keySizeSp))
         return col
+    }
+
+    private fun buildSymbolsBottomRow(keySizeSp: Float): LinearLayout {
+        val isFa = typingLang == "fa"
+        val row = createKeyRow(0.95f)
+
+        // [اب‌پ] / [ABC] return to letters
+        row.addView(
+            createSpecialTextKey(
+                label = if (isFa) "اب‌پ" else "ABC",
+                weight = 1.38f,
+                textSizeSp = keySizeSp - 4f
+            ) {
+                kbPanel = KbPanel.LETTERS
+                symbolsPage2 = false
+                rebuildKeyboardPanel()
+                refreshTopBarMode()
+            }
+        )
+
+        // Comma
+        row.addView(createSimpleTextKey(",", 0.86f, keySizeSp))
+
+        // Stacked [12 / 34] numeric pad switch
+        row.addView(
+            createSpecialTextKey(
+                label = "12\n34",
+                weight = 0.86f,
+                textSizeSp = 11f
+            ) {
+                kbPanel = KbPanel.NUMERIC
+                symbolsPage2 = false
+                rebuildKeyboardPanel()
+                refreshTopBarMode()
+            }
+        )
+
+        // Space bar
+        val spaceLabel = if (isFa) getString(R.string.label_space_fa) else getString(R.string.label_space_en)
+        row.addView(createSpaceKey(2.85f, spaceLabel))
+
+        // Period
+        row.addView(createSimpleTextKey(".", 0.86f, keySizeSp))
+
+        // Enter
+        row.addView(createEnterKey(1.30f))
+        return row
     }
 
     private fun buildNumericPanel(): View {
@@ -1050,47 +1105,46 @@ class TinyAsrImeService : InputMethodService() {
         val isFa = typingLang == "fa"
         val row = createKeyRow(0.94f)
 
-        // [?123]
+        // [؟۳۲۱] / [?123]
         val symLabel = if (kbPanel == KbPanel.SYMBOLS) {
-            if (isFa) "الفبا" else "ABC"
+            if (isFa) "اب‌پ" else "ABC"
         } else {
-            if (isFa) "?۱۲۳" else "?123"
+            if (isFa) "؟۳۲۱" else "?123"
         }
         row.addView(
-            createSpecialTextKey(symLabel, 1.35f, keySizeSp - 4f) {
+            createSpecialTextKey(symLabel, 1.38f, keySizeSp - 4f) {
                 kbPanel = if (kbPanel == KbPanel.SYMBOLS) KbPanel.LETTERS else KbPanel.SYMBOLS
+                symbolsPage2 = false
                 rebuildKeyboardPanel()
                 refreshTopBarMode()
             }
         )
 
-        // [🌐] Language switch
-        row.addView(createGlobeKey(0.85f))
-
-        // Wider single-tap comma (or @ in email fields)
+        // Comma key with subtle emoji hint (tap = ،, long-press = Emoji panel)
         val commaChar = when {
             isEmailOrUriField -> "@"
             isFa -> "،"
             else -> ","
         }
-        row.addView(createSimpleTextKey(commaChar, 0.92f, keySizeSp))
+        row.addView(createCommaEmojiKey(commaChar, 0.90f, keySizeSp))
+
+        // [🌐] Language switch
+        row.addView(createGlobeKey(0.86f))
 
         // Space bar with 24dp cursor-slide threshold
         val spaceLabel = if (isFa) getString(R.string.label_space_fa) else getString(R.string.label_space_en)
-        row.addView(createSpaceKey(if (isFa) 2.55f else 3.25f, spaceLabel))
+        row.addView(createSpaceKey(if (isFa) 2.50f else 3.25f, spaceLabel))
 
-        // Direct one-tap ZWNJ key for Persian letters panel
+        // Direct one-tap ZWNJ icon key right of Space bar for Persian
         if (isFa) {
-            row.addView(createZwnjSymbolKey(0.88f, 10f).apply {
-                if (this is TextView) text = "‌نیم"
-            })
+            row.addView(createZwnjSymbolKey(0.82f, 10f))
         }
 
-        // Wider period key (long-press ؟ / ?)
-        row.addView(createPeriodKey(0.92f, keySizeSp, isFa))
+        // Period key with subtle hint (long-press ؟ / ?)
+        row.addView(createPeriodKey(0.90f, keySizeSp, isFa))
 
-        // [⏎] Dynamic Enter/Send/Search/Done/Next
-        row.addView(createEnterKey(1.28f))
+        // [↵] Dynamic Enter/Send/Search/Done/Next
+        row.addView(createEnterKey(1.30f))
         return row
     }
 
@@ -1548,49 +1602,116 @@ class TinyAsrImeService : InputMethodService() {
 
     private fun createZwnjSymbolKey(weight: Float, textSizeSp: Float): View {
         val c = colors
-        return TextView(this).apply {
-            text = "نیم‌فاصله"
-            setTextColor(c.specialInk)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
-            gravity = Gravity.CENTER
-            includeFontPadding = false
+        return ImageView(this).apply {
+            setImageResource(R.drawable.ic_zwnj)
+            imageTintList = ColorStateList.valueOf(c.keyInk)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            val pad = dp(8)
+            setPadding(pad, pad, pad, pad)
             contentDescription = getString(R.string.cd_zwnj)
             layoutParams = keyMarginParams(weight)
-            background = makeKeyDrawable(c.special, dp(8).toFloat())
+            background = makeKeyDrawable(c.key, dp(8).toFloat())
             isSoundEffectsEnabled = false
             setOnClickListener {
                 if (isRecording) return@setOnClickListener
+                performKeyHaptic(this)
                 flushPendingDownCommit()
                 commitTypedText(KeyboardData.ZWNJ)
             }
         }
     }
 
-    private fun createPeriodKey(weight: Float, textSizeSp: Float, isFa: Boolean): View {
+    private fun createCommaEmojiKey(commaChar: String, weight: Float, textSizeSp: Float): View {
         val c = colors
-        val tv = TextView(this).apply {
-            text = "."
-            setTextColor(c.keyInk)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
-            gravity = Gravity.CENTER
-            includeFontPadding = false
+        return FrameLayout(this).apply {
             layoutParams = keyMarginParams(weight)
             background = makeKeyDrawable(c.key, dp(8).toFloat())
+            contentDescription = commaChar
             isSoundEffectsEnabled = false
+            val hint = ImageView(this@TinyAsrImeService).apply {
+                setImageResource(R.drawable.ic_emoji)
+                imageTintList = ColorStateList.valueOf(c.hintInk)
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                layoutParams = FrameLayout.LayoutParams(dp(12), dp(12), Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+                    topMargin = dp(4)
+                }
+            }
+            val main = TextView(this@TinyAsrImeService).apply {
+                text = commaChar
+                setTextColor(c.keyInk)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                ).apply { topMargin = dp(6) }
+            }
+            addView(hint)
+            addView(main)
             setOnClickListener {
                 if (isRecording) return@setOnClickListener
+                performKeyHaptic(this)
+                flushPendingDownCommit()
+                commitTypedText(commaChar)
+            }
+            setOnLongClickListener {
+                if (isRecording) return@setOnLongClickListener true
+                performKeyHaptic(this)
+                kbPanel = KbPanel.EMOJI
+                rebuildKeyboardPanel()
+                refreshTopBarMode()
+                true
+            }
+        }
+    }
+
+    private fun createPeriodKey(weight: Float, textSizeSp: Float, isFa: Boolean): View {
+        val c = colors
+        return FrameLayout(this).apply {
+            layoutParams = keyMarginParams(weight)
+            background = makeKeyDrawable(c.key, dp(8).toFloat())
+            contentDescription = "."
+            isSoundEffectsEnabled = false
+            val hint = TextView(this@TinyAsrImeService).apply {
+                text = if (isFa) "؟" else "?"
+                setTextColor(c.hintInk)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+                includeFontPadding = false
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                ).apply { topMargin = dp(3) }
+            }
+            val main = TextView(this@TinyAsrImeService).apply {
+                text = "."
+                setTextColor(c.keyInk)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
+                gravity = Gravity.CENTER
+                includeFontPadding = false
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                ).apply { topMargin = dp(4) }
+            }
+            addView(hint)
+            addView(main)
+            setOnClickListener {
+                if (isRecording) return@setOnClickListener
+                performKeyHaptic(this)
                 flushPendingDownCommit()
                 commitTypedText(".")
             }
             setOnLongClickListener {
                 if (isRecording) return@setOnLongClickListener true
+                performKeyHaptic(this)
                 val alt = if (isFa) "؟" else "?"
                 showAltPopup(this, alt)
                 commitTypedText(alt)
                 true
             }
         }
-        return tv
     }
 
     private fun createSpecialTextKey(
@@ -2099,7 +2220,7 @@ class TinyAsrImeService : InputMethodService() {
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
-                setColor(this@TinyAsrImeService.colors.accent)
+                setColor(colors.accent)
                 cornerRadius = dp(10).toFloat()
             }
             setPadding(dp(12), dp(6), dp(12), dp(6))
@@ -2251,7 +2372,7 @@ class TinyAsrImeService : InputMethodService() {
         banner.visibility = if (visible) View.VISIBLE else View.GONE
         if (!visible) return
         banner.background = GradientDrawable().apply {
-            setColor(this@TinyAsrImeService.colors.dangerBg)
+            setColor(colors.dangerBg)
             cornerRadius = dp(8).toFloat()
         }
         statusBannerText?.text = text

@@ -90,19 +90,31 @@ object KeyboardData {
         listOf("z", "x", "c", "v", "b", "n", "m").map { KeySpec(it) }
     )
 
-    // Symbols panel now includes a number row at the top + direct ZWNJ key for Persian
+    // Persian symbols matching the reference layout (3 rows + bottom row = 4 rows total)
     val faSymbols: List<List<String>> = listOf(
         faNumbers,
-        listOf("-", "/", ":", "؛", "(", ")", "٪", "&", "@", "\""),
-        listOf(".", "،", "؟", "!", "'", "«", "»", "ـ", "#", "*"),
-        listOf("‌", "\u0670", "\u0651", "\u064B", "\u064F", "\u0650", "\u064E", "\u0652")
+        listOf("@", "#", "﷼", "_", "&", "-", "+", "(", ")", ","),
+        listOf("/", "«", "»", ":", "؛", "!", "؟")
     )
 
+    // Secondary Persian symbols page opened via =\<
+    val faSymbolsMore: List<List<String>> = listOf(
+        faNumbers,
+        listOf("~", "`", "|", "•", "٪", "×", "÷", "\"", "'", "*"),
+        listOf("=", "<", ">", "\\", "[", "]", "ـ", "\u064B", "\u0651")
+    )
+
+    // English symbols matched to the same compact 4-row structure
     val enSymbols: List<List<String>> = listOf(
         enNumbers,
-        listOf("-", "/", ":", ";", "(", ")", "$", "&", "@", "\""),
-        listOf(".", ",", "?", "!", "'", "*", "+", "=", "[", "]"),
-        listOf("#", "~", "`", "|", "\\", "<", ">")
+        listOf("@", "#", "$", "_", "&", "-", "+", "(", ")", "/"),
+        listOf("*", "\"", "'", ":", ";", "!", "?")
+    )
+
+    val enSymbolsMore: List<List<String>> = listOf(
+        enNumbers,
+        listOf("~", "`", "|", "•", "%", "^", "=", "{", "}", "\\"),
+        listOf("<", ">", "[", "]", "×", "÷", "°")
     )
 
     /** Spatial neighbor map for weighting SymSpell typo corrections. */

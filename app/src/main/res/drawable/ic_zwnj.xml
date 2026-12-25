@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Left pointing triangle -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M9.5,9L5.5,12L9.5,15Z" />
+    <!-- Right pointing triangle -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M14.5,9L18.5,12L14.5,15Z" />
+    <!-- Dashed center vertical bar -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M11.2,4h1.6v3.2h-1.6zM11.2,8.4h1.6v3.2h-1.6zM11.2,12.8h1.6v3.2h-1.6zM11.2,17.2h1.6v3.2h-1.6z" />
+</vector>
