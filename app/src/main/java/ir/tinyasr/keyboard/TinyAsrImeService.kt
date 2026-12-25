@@ -3,6 +3,9 @@ package ir.tinyasr.keyboard
 import android.Manifest
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -17,7 +20,6 @@ import android.os.Looper
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
-import android.view.HapticFeedbackConstants
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -124,6 +126,7 @@ class TinyAsrImeService : InputMethodService() {
     private var panelContainer: FrameLayout? = null
     private var themeOverlay: FrameLayout? = null
     private var dragHandleBar: View? = null
+    private var topBarView: View? = null
 
     // Current theme palette cache
     private var colors: ThemeColors = KeyboardData.presets.first().light
@@ -150,6 +153,7 @@ class TinyAsrImeService : InputMethodService() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
             setBackgroundColor(Color.TRANSPARENT)
+            isSoundEffectsEnabled = false
         }
         rootFrame = frame
 
@@ -158,7 +162,7 @@ class TinyAsrImeService : InputMethodService() {
             layoutDirection = View.LAYOUT_DIRECTION_LTR
             clipChildren = false
             clipToPadding = false
-            setPadding(dp(6), 0, dp(6), dp(10))
+            setPadding(dp(2), 0, dp(2), dp(6))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 dp(kbPrefs.heightDp)
@@ -169,11 +173,12 @@ class TinyAsrImeService : InputMethodService() {
         kbContainer = container
         frame.addView(container)
 
-        // 1. Top drag handle bar
-        container.addView(buildHandleBar())
+        // (No drag handle: matches reference design; height in theme picker)
 
-        // 2. Suggestion & action bar (44dp)
-        container.addView(buildTopBar())
+        // 2. Toolbar (mic / settings / clipboard / emoji / grid)
+        val topBar = buildTopBar()
+        topBarView = topBar
+        container.addView(topBar)
 
         // 3. Optional voice status strip (hidden when idle & ready)
         val banner = buildStatusBanner()
@@ -359,99 +364,107 @@ class TinyAsrImeService : InputMethodService() {
     }
 
     private fun buildTopBar(): View {
+        val isFa = typingLang == "fa"
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutDirection = View.LAYOUT_DIRECTION_LTR
+            // FA: mic on the left, grid on the right. EN: mirrored (reference screenshots).
+            layoutDirection = if (isFa) View.LAYOUT_DIRECTION_LTR else View.LAYOUT_DIRECTION_RTL
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(44)
+                dp(52)
             )
-            setPadding(dp(4), 0, dp(4), 0)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply { setColor(Color.parseColor("#2b2b2b")) }
+            isSoundEffectsEnabled = false
         }
 
-        // Suggestions container (3 pills)
-        val sugRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply {
-                marginEnd = dp(4)
-            }
+        fun spacer() = View(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         }
-        suggestionContainer = sugRow
-        suggestionButtons.clear()
-        for (i in 0 until 3) {
-            val tv = TextView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    0,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    1f
-                ).apply {
-                    marginStart = if (i > 0) dp(4) else 0
-                    topMargin = dp(2)
-                    bottomMargin = dp(2)
-                }
-                gravity = Gravity.CENTER
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-                setTypeface(null, Typeface.BOLD)
-                setPadding(dp(8), 0, dp(8), 0)
-                setOnClickListener {
-                    performKeyHaptic(this)
-                    applySuggestion(text.toString())
-                }
-            }
-            suggestionButtons.add(tv)
-            sugRow.addView(tv)
-        }
-        row.addView(sugRow)
 
-        // Emoji toggle button (40dp circle)
-        val emojiBtn = createCircleIconButton(R.drawable.ic_emoji, getString(R.string.cd_emoji)) {
-            performKeyHaptic(it)
+        // Mic in a gray circle (voice typing)
+        val micBtn = createCircleIconButton(R.drawable.ic_mic, getString(R.string.cd_mic)) {
+            toggleRecording()
+        }
+        micBtn.setOnLongClickListener {
+            switchMode(if (currentMode == VoiceMode.FA) VoiceMode.EN_FA else VoiceMode.FA)
+            true
+        }
+        btnMic = micBtn
+        row.addView(micBtn)
+        row.addView(spacer())
+
+        // Settings
+        row.addView(createToolbarIconButton(R.drawable.ic_settings, getString(R.string.cd_settings)) {
+            openSettings()
+        })
+        row.addView(spacer())
+
+        // Clipboard (paste)
+        row.addView(createToolbarIconButton(R.drawable.ic_clipboard, getString(R.string.cd_clipboard)) {
+            pasteFromClipboard()
+        })
+        row.addView(spacer())
+
+        // Emoji
+        val emojiBtn = createToolbarIconButton(R.drawable.ic_emoji, getString(R.string.cd_emoji)) {
             kbPanel = if (kbPanel == KbPanel.EMOJI) KbPanel.LETTERS else KbPanel.EMOJI
             rebuildKeyboardPanel()
             applyThemeToChrome()
         }
         btnEmojiToggle = emojiBtn
         row.addView(emojiBtn)
+        row.addView(spacer())
 
-        // Mic button (40dp circle)
-        val micBtn = createCircleIconButton(R.drawable.ic_mic, getString(R.string.cd_mic)) {
-            performKeyHaptic(it)
-            toggleRecording()
-        }
-        micBtn.setOnLongClickListener {
-            // Long press mic switches voice model mode FA <-> EN+FA cleanly
-            performKeyHaptic(it)
-            switchMode(if (currentMode == VoiceMode.FA) VoiceMode.EN_FA else VoiceMode.FA)
-            true
-        }
-        btnMic = micBtn
-        row.addView(micBtn)
-
-        // Palette / theme picker button (40dp circle)
-        val palBtn = createCircleIconButton(R.drawable.ic_palette, getString(R.string.cd_palette)) {
-            performKeyHaptic(it)
+        // Grid menu (theme picker)
+        val gridBtn = createToolbarIconButton(R.drawable.ic_grid, getString(R.string.cd_palette)) {
             themePickerOpen = !themePickerOpen
             if (themePickerOpen) buildThemePickerContent()
             overlayVisibility()
         }
-        btnPalette = palBtn
-        row.addView(palBtn)
+        btnPalette = gridBtn
+        row.addView(gridBtn)
 
         return row
     }
 
-    private fun createCircleIconButton(iconRes: Int, cd: String, onClick: (View) -> Unit): ImageButton {
+    private fun createToolbarIconButton(iconRes: Int, cd: String, onClick: (View) -> Unit): ImageButton {
         return ImageButton(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(40), dp(40)).apply {
-                marginStart = dp(5)
-            }
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
             setImageResource(iconRes)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             setPadding(dp(9), dp(9), dp(9), dp(9))
             contentDescription = cd
+            background = makeKeyDrawable(Color.TRANSPARENT, dp(999).toFloat(), isTransparentBase = true)
+            imageTintList = ColorStateList.valueOf(Color.parseColor("#c8c8c8"))
+            isSoundEffectsEnabled = false
+            setOnClickListener(onClick)
+        }
+    }
+
+    private fun pasteFromClipboard() {
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+            val clip: ClipData? = cm.primaryClip
+            if (clip != null && clip.itemCount > 0) {
+                val text = clip.getItemAt(0).coerceToText(this)?.toString()
+                if (!text.isNullOrEmpty()) commitTypedText(text)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun createCircleIconButton(iconRes: Int, cd: String, onClick: (View) -> Unit): ImageButton {
+        return ImageButton(this).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(44))
+            setImageResource(iconRes)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(9), dp(9), dp(9), dp(9))
+            contentDescription = cd
+            background = makeKeyDrawable(Color.parseColor("#5a5a5a"), dp(999).toFloat())
+            imageTintList = ColorStateList.valueOf(Color.WHITE)
+            isSoundEffectsEnabled = false
             setOnClickListener(onClick)
         }
     }
@@ -503,45 +516,15 @@ class TinyAsrImeService : InputMethodService() {
     }
 
     private fun applyThemeToChrome() {
-        val kbBgDrawable = GradientDrawable().apply {
-            setColor(colors.bg)
-            cornerRadii = floatArrayOf(
-                dp(28).toFloat(), dp(28).toFloat(),
-                dp(28).toFloat(), dp(28).toFloat(),
-                0f, 0f, 0f, 0f
-            )
-        }
-        kbContainer?.background = kbBgDrawable
-
-        val kbInk = KeyboardData.inkFor(colors.bg)
-        val keyInk = KeyboardData.inkFor(colors.key)
-        val specialInk = KeyboardData.inkFor(colors.special)
-
-        dragHandleBar?.background = GradientDrawable().apply {
-            setColor(KeyboardData.withAlpha(kbInk, 102)) // 40%
-            cornerRadius = dp(999).toFloat()
-        }
-
-        suggestionContainer?.layoutDirection =
-            if (typingLang == "fa") View.LAYOUT_DIRECTION_RTL else View.LAYOUT_DIRECTION_LTR
-
-        suggestionButtons.forEachIndexed { idx, tv ->
-            val isMid = idx == 1
-            val bg = if (isMid) colors.special else Color.TRANSPARENT
-            val ink = if (isMid) specialInk else kbInk
-            tv.background = makeKeyDrawable(bg, dp(999).toFloat(), isTransparentBase = !isMid)
-            tv.setTextColor(ink)
-        }
-
-        // Top circle buttons
+        kbContainer?.background = GradientDrawable().apply { setColor(colors.bg) }
         btnEmojiToggle?.apply {
             setImageResource(if (kbPanel == KbPanel.EMOJI) R.drawable.ic_keyboard else R.drawable.ic_emoji)
-            background = makeKeyDrawable(colors.key, dp(999).toFloat())
-            imageTintList = ColorStateList.valueOf(keyInk)
+            background = makeKeyDrawable(Color.TRANSPARENT, dp(999).toFloat(), isTransparentBase = true)
+            imageTintList = ColorStateList.valueOf(Color.parseColor("#c8c8c8"))
         }
         btnPalette?.apply {
-            background = makeKeyDrawable(colors.key, dp(999).toFloat())
-            imageTintList = ColorStateList.valueOf(keyInk)
+            background = makeKeyDrawable(Color.TRANSPARENT, dp(999).toFloat(), isTransparentBase = true)
+            imageTintList = ColorStateList.valueOf(Color.parseColor("#c8c8c8"))
         }
         updateMicVisual()
     }
@@ -555,8 +538,8 @@ class TinyAsrImeService : InputMethodService() {
             startMicPulse()
         } else {
             stopMicPulse()
-            mic.background = makeKeyDrawable(colors.key, dp(999).toFloat())
-            mic.imageTintList = ColorStateList.valueOf(keyInk)
+            mic.background = makeKeyDrawable(Color.parseColor("#5a5a5a"), dp(999).toFloat())
+            mic.imageTintList = ColorStateList.valueOf(Color.WHITE)
         }
     }
 
@@ -632,14 +615,14 @@ class TinyAsrImeService : InputMethodService() {
                 val sidePad = (resources.displayMetrics.widthPixels * 0.045f).roundToInt()
                 r.setPadding(sidePad, 0, sidePad, 0)
             }
-            if (rowIdx == 2) {
-                r.addView(createShiftKey(1.5f))
+            if (rowIdx == 2 && !isFa) {
+                r.addView(createShiftKey(1.4f))
             }
             for (spec in keys) {
                 r.addView(createLetterKey(spec, isFa, keySizeSp))
             }
             if (rowIdx == 2) {
-                r.addView(createBackspaceKey(1.5f))
+                r.addView(createBackspaceKey(if (isFa) 1.15f else 1.4f))
             }
             col.addView(r)
         }
@@ -694,35 +677,99 @@ class TinyAsrImeService : InputMethodService() {
         val isFa = typingLang == "fa"
         val row = createKeyRow(0.95f)
 
-        // Symbols / Alpha toggle (1.4)
+        // Symbols / Alpha toggle: gray pill (?123 / ?۱۲۳)
         val symLabel = if (kbPanel == KbPanel.SYMBOLS) {
             if (isFa) "الفبا" else "ABC"
         } else {
-            if (isFa) "!#1" else "?123"
+            if (isFa) "?۱۲۳" else "?123"
         }
         row.addView(
-            createSpecialTextKey(symLabel, 1.4f, keySizeSp - 4f) {
+            createSpecialTextKey(symLabel, 1.35f, keySizeSp - 4f) {
                 kbPanel = if (kbPanel == KbPanel.SYMBOLS) KbPanel.LETTERS else KbPanel.SYMBOLS
                 rebuildKeyboardPanel()
             }
         )
 
-        // Comma (0.8)
-        row.addView(createSimpleTextKey(if (isFa) "،" else ",", 0.8f, keySizeSp))
+        // Emoji + comma key (tap: emoji panel, long-press: comma)
+        row.addView(createEmojiCommaKey(0.75f, isFa))
 
-        // Space pill (3.6)
-        row.addView(createSpaceKey(3.6f, if (isFa) getString(R.string.label_space_fa) else getString(R.string.label_space_en)))
+        // Globe (language switch)
+        row.addView(createGlobeKey(0.85f, if (isFa) "EN" else "FA"))
 
-        // Globe + secondary lang badge (1.0)
-        row.addView(createGlobeKey(1.0f, if (isFa) "EN" else "FA"))
+        // Space pill with language name
+        row.addView(createSpaceKey(3.4f, if (isFa) getString(R.string.label_space_fa) else getString(R.string.label_space_en)))
 
-        // Period (0.8)
-        row.addView(createSimpleTextKey(".", 0.8f, keySizeSp))
+        if (isFa) {
+            // Cursor move key (FA screenshot only)
+            row.addView(createCursorKey(0.85f))
+        }
 
-        // Enter (1.5)
-        row.addView(createEnterKey(1.5f))
+        // Period
+        row.addView(createSimpleTextKey(".", 0.7f, keySizeSp))
+
+        // Enter: dark-blue pill
+        row.addView(createEnterKey(1.35f))
 
         return row
+    }
+
+    private fun createEmojiCommaKey(weight: Float, isFa: Boolean): View {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            layoutParams = keyMarginParams(weight)
+            background = makeKeyDrawable(Color.TRANSPARENT, dp(14).toFloat(), isTransparentBase = true)
+            contentDescription = getString(R.string.cd_emoji)
+            isClickable = true
+            isSoundEffectsEnabled = false
+        }
+        box.addView(ImageView(this).apply {
+            setImageResource(R.drawable.ic_emoji)
+            imageTintList = ColorStateList.valueOf(Color.parseColor("#e8e8e8"))
+            layoutParams = LinearLayout.LayoutParams(dp(22), dp(22))
+        })
+        box.addView(TextView(this).apply {
+            text = if (isFa) "،" else ","
+            setTextColor(Color.parseColor("#e8e8e8"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            includeFontPadding = false
+        })
+        box.setOnClickListener {
+            kbPanel = if (kbPanel == KbPanel.EMOJI) KbPanel.LETTERS else KbPanel.EMOJI
+            rebuildKeyboardPanel()
+            applyThemeToChrome()
+        }
+        box.setOnLongClickListener {
+            commitTypedText(if (isFa) "،" else ",")
+            true
+        }
+        return box
+    }
+
+    private fun createCursorKey(weight: Float): View {
+        return ImageButton(this).apply {
+            layoutParams = keyMarginParams(weight)
+            background = makeKeyDrawable(Color.TRANSPARENT, dp(14).toFloat(), isTransparentBase = true)
+            setImageResource(R.drawable.ic_cursor_move)
+            imageTintList = ColorStateList.valueOf(Color.parseColor("#e8e8e8"))
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(6), dp(10), dp(6), dp(10))
+            contentDescription = getString(R.string.cd_cursor)
+            isSoundEffectsEnabled = false
+            setOnTouchListener { v, event ->
+                if (event.actionMasked == MotionEvent.ACTION_UP) {
+                    val keyCode = if (event.x < v.width / 2f) {
+                        KeyEvent.KEYCODE_DPAD_LEFT
+                    } else {
+                        KeyEvent.KEYCODE_DPAD_RIGHT
+                    }
+                    currentInputConnection?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, keyCode))
+                    currentInputConnection?.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, keyCode))
+                    v.performClick()
+                }
+                true
+            }
+        }
     }
 
     private fun buildEmojiPanel(): View {
@@ -915,12 +962,12 @@ class TinyAsrImeService : InputMethodService() {
             shiftState != ShiftState.OFF -> spec.main.uppercase()
             else -> spec.main
         }
-        val displayAlt = spec.alt?.let { if (shiftedAlt) spec.main else it }
-        val keyInk = KeyboardData.inkFor(colors.key)
+        val keyInk = Color.parseColor("#f2f2f2")
 
         val cell = FrameLayout(this).apply {
             layoutParams = keyMarginParams(1f)
-            background = makeKeyDrawable(colors.key, dp(14).toFloat())
+            background = makeKeyDrawable(Color.TRANSPARENT, dp(14).toFloat(), isTransparentBase = true)
+            isSoundEffectsEnabled = false
             isClickable = true
             isFocusable = false
             contentDescription = if (spec.alt != null) "$displayMain (${spec.alt})" else displayMain
@@ -939,24 +986,6 @@ class TinyAsrImeService : InputMethodService() {
             )
         }
         cell.addView(mainTv)
-
-        if (displayAlt != null) {
-            val altTv = TextView(this).apply {
-                text = displayAlt
-                setTextColor(KeyboardData.withAlpha(keyInk, 140)) // 55%
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-                includeFontPadding = false
-                layoutParams = FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    gravity = Gravity.TOP or Gravity.END
-                    topMargin = dp(2)
-                    marginEnd = dp(4)
-                }
-            }
-            cell.addView(altTv)
-        }
 
         var longPressed = false
         val longPressRunnable = Runnable {
@@ -1007,7 +1036,7 @@ class TinyAsrImeService : InputMethodService() {
     }
 
     private fun createSimpleTextKey(label: String, weight: Float, textSizeSp: Float): View {
-        val keyInk = KeyboardData.inkFor(colors.key)
+        val keyInk = Color.parseColor("#f2f2f2")
         return TextView(this).apply {
             text = label
             setTextColor(keyInk)
@@ -1015,9 +1044,9 @@ class TinyAsrImeService : InputMethodService() {
             gravity = Gravity.CENTER
             includeFontPadding = false
             layoutParams = keyMarginParams(weight)
-            background = makeKeyDrawable(colors.key, dp(14).toFloat())
+            background = makeKeyDrawable(Color.TRANSPARENT, dp(14).toFloat(), isTransparentBase = true)
+            isSoundEffectsEnabled = false
             setOnClickListener {
-                performKeyHaptic(this)
                 commitTypedText(label)
             }
         }
@@ -1029,16 +1058,16 @@ class TinyAsrImeService : InputMethodService() {
         textSizeSp: Float,
         onClick: () -> Unit
     ): View {
-        val ink = KeyboardData.inkFor(colors.special)
         return TextView(this).apply {
             text = label
-            setTextColor(ink)
+            setTextColor(Color.parseColor("#f2f2f2"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
-            setTypeface(null, Typeface.BOLD)
+            setTypeface(null, Typeface.NORMAL)
             gravity = Gravity.CENTER
             includeFontPadding = false
             layoutParams = keyMarginParams(weight)
-            background = makeKeyDrawable(colors.special, dp(14).toFloat())
+            background = makeKeyDrawable(Color.parseColor("#7a7a7a"), dp(999).toFloat())
+            isSoundEffectsEnabled = false
             setOnClickListener {
                 performKeyHaptic(this)
                 onClick()
@@ -1047,18 +1076,17 @@ class TinyAsrImeService : InputMethodService() {
     }
 
     private fun createSpaceKey(weight: Float, label: String): View {
-        val keyInk = KeyboardData.inkFor(colors.key)
         return TextView(this).apply {
             text = label
-            setTextColor(KeyboardData.withAlpha(keyInk, 155)) // ~60%
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setTypeface(null, Typeface.BOLD)
+            setTextColor(Color.parseColor("#f2f2f2"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+            setTypeface(null, Typeface.NORMAL)
             gravity = Gravity.CENTER
             contentDescription = getString(R.string.key_space)
             layoutParams = keyMarginParams(weight)
-            background = makeKeyDrawable(colors.key, dp(999).toFloat())
+            background = makeKeyDrawable(Color.parseColor("#7a7a7a"), dp(999).toFloat())
+            isSoundEffectsEnabled = false
             setOnClickListener {
-                performKeyHaptic(this)
                 commitTypedText(" ")
             }
         }
@@ -1066,11 +1094,12 @@ class TinyAsrImeService : InputMethodService() {
 
     private fun createShiftKey(weight: Float): View {
         val active = shiftState != ShiftState.OFF
-        val bg = if (active) colors.accent else colors.special
-        val ink = KeyboardData.inkFor(bg)
+        val bg = if (active) Color.parseColor("#5a5a5a") else Color.TRANSPARENT
+        val ink = Color.parseColor("#e8e8e8")
         return ImageButton(this).apply {
             layoutParams = keyMarginParams(weight)
-            background = makeKeyDrawable(bg, dp(14).toFloat())
+            background = makeKeyDrawable(bg, dp(14).toFloat(), isTransparentBase = !active)
+            isSoundEffectsEnabled = false
             setImageResource(if (shiftState == ShiftState.CAPS) R.drawable.ic_shift_filled else R.drawable.ic_shift)
             imageTintList = ColorStateList.valueOf(ink)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
@@ -1091,10 +1120,11 @@ class TinyAsrImeService : InputMethodService() {
     }
 
     private fun createBackspaceKey(weight: Float): View {
-        val ink = KeyboardData.inkFor(colors.special)
+        val ink = Color.parseColor("#e8e8e8")
         val btn = ImageButton(this).apply {
             layoutParams = keyMarginParams(weight)
-            background = makeKeyDrawable(colors.special, dp(14).toFloat())
+            background = makeKeyDrawable(Color.TRANSPARENT, dp(14).toFloat(), isTransparentBase = true)
+            isSoundEffectsEnabled = false
             setImageResource(R.drawable.ic_backspace)
             imageTintList = ColorStateList.valueOf(ink)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
@@ -1122,45 +1152,31 @@ class TinyAsrImeService : InputMethodService() {
     }
 
     private fun createGlobeKey(weight: Float, nextLangCode: String): View {
-        val ink = KeyboardData.inkFor(colors.special)
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
+        val btn = ImageButton(this).apply {
             layoutParams = keyMarginParams(weight)
-            background = makeKeyDrawable(colors.special, dp(14).toFloat())
-            contentDescription = getString(R.string.cd_globe)
-            isClickable = true
-        }
-        box.addView(ImageView(this).apply {
+            background = makeKeyDrawable(Color.TRANSPARENT, dp(14).toFloat(), isTransparentBase = true)
             setImageResource(R.drawable.ic_globe)
-            imageTintList = ColorStateList.valueOf(ink)
-            layoutParams = LinearLayout.LayoutParams(dp(18), dp(18))
-        })
-        box.addView(TextView(this).apply {
-            text = nextLangCode
-            setTextColor(ink)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
-            setTypeface(null, Typeface.BOLD)
-            includeFontPadding = false
-        })
-        box.setOnClickListener {
-            performKeyHaptic(box)
-            toggleTypingLanguage()
+            imageTintList = ColorStateList.valueOf(Color.parseColor("#e8e8e8"))
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            contentDescription = getString(R.string.cd_globe)
+            isSoundEffectsEnabled = false
         }
-        box.setOnLongClickListener {
-            performKeyHaptic(box)
+        btn.setOnClickListener { toggleTypingLanguage() }
+        btn.setOnLongClickListener {
             switchToPreviousKeyboard()
             true
         }
-        return box
+        return btn
     }
 
     private fun createEnterKey(weight: Float): View {
-        val ink = KeyboardData.inkFor(colors.accent)
         return ImageButton(this).apply {
             layoutParams = keyMarginParams(weight)
-            background = makeKeyDrawable(colors.accent, dp(14).toFloat())
-            setImageResource(R.drawable.ic_enter)
+            background = makeKeyDrawable(Color.parseColor("#0b4f6c"), dp(999).toFloat())
+            isSoundEffectsEnabled = false
+            setImageResource(if (typingLang == "fa") R.drawable.ic_enter_rtl else R.drawable.ic_enter)
+            val ink = Color.WHITE
             imageTintList = ColorStateList.valueOf(ink)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
             setPadding(dp(8), dp(8), dp(8), dp(8))
@@ -1566,6 +1582,16 @@ class TinyAsrImeService : InputMethodService() {
             }
         }
 
+        // Rebuild toolbar so its direction mirrors the new language.
+        val container = kbContainer
+        val oldBar = topBarView
+        if (container != null && oldBar != null) {
+            val idx = container.indexOfChild(oldBar)
+            container.removeView(oldBar)
+            val newBar = buildTopBar()
+            topBarView = newBar
+            container.addView(newBar, if (idx >= 0) idx else 0)
+        }
         applyThemeToChrome()
         rebuildKeyboardPanel()
         updateSuggestions()
@@ -1676,7 +1702,7 @@ class TinyAsrImeService : InputMethodService() {
 
     private fun makeKeyDrawable(baseColor: Int, radiusPx: Float, isTransparentBase: Boolean = false): StateListDrawable {
         val pressedColor = if (isTransparentBase) {
-            KeyboardData.withAlpha(colors.special, 180)
+            Color.parseColor("#3a3a3a")
         } else {
             val lum = KeyboardData.relativeLuminance(baseColor)
             if (lum > 0.35) {
@@ -1704,14 +1730,8 @@ class TinyAsrImeService : InputMethodService() {
         return (hDp / 17.5f).coerceIn(16f, 23f)
     }
 
+    // No vibration and no key sound while typing (user request).
     private fun performKeyHaptic(view: View) {
-        try {
-            view.performHapticFeedback(
-                HapticFeedbackConstants.KEYBOARD_TAP,
-                HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING
-            )
-        } catch (_: Exception) {
-        }
     }
 
     private fun dp(value: Int): Int =

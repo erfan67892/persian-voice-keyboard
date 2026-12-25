@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">کیبورد صوتی TinyASR</string>
-    <string name="ime_name">کیبورد صوتی فارسی/انگلیسی (TinyASR)</string>
+    <string name="app_name">Eboard</string>
+    <string name="ime_name">Eboard</string>
     <string name="subtype_fa">فارسی (آفلاین)</string>
     <string name="subtype_en_fa">فارسی + انگلیسی (آفلاین)</string>
 
@@ -31,6 +31,8 @@
     <string name="cd_keyboard">برگشت به کیبورد</string>
     <string name="cd_palette">رنگ کیبورد</string>
     <string name="cd_shift">شیفت</string>
+    <string name="cd_clipboard">کلیپ‌بورد</string>
+    <string name="cd_cursor">جابه‌جایی مکان‌نما</string>
 
     <string name="label_space_fa">فارسی</string>
     <string name="label_space_en">English</string>
@@ -43,7 +45,7 @@
     <string name="theme_reset">بازنشانی</string>
     <string name="theme_open_settings">تنظیمات مدل‌ها و واژه‌نامه</string>
 
-    <string name="settings_title">تنظیمات کیبورد صوتی آفلاین</string>
+    <string name="settings_title">تنظیمات Eboard</string>
     <string name="settings_subtitle">مبتنی بر TelegramMessenger/TinyASR — بدون نیاز به اینترنت و بدون مجوز شبکه</string>
 
     <string name="section_setup">راه‌اندازی اولیه</string>

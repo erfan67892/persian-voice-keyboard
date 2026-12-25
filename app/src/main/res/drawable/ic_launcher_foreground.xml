@@ -1,0 +1,10 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Minimal letter E -->
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M38,32 h34 v9 H48 v13 h20 v9 H48 v13 h24 v9 H38 Z"/>
+    <!-- mic dot accent -->
+    <path android:fillColor="#0B7FA8"
+        android:pathData="M76,68 m-5,0 a5,5 0,1 1,10 0 a5,5 0,1 1,-10 0"/>
+</vector>

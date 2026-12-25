@@ -33,39 +33,19 @@ object KeyboardData {
 
     val faNumbers: List<String> = listOf("۱", "۲", "۳", "۴", "۵", "۶", "۷", "۸", "۹", "۰")
 
+    // Visual left-to-right order exactly as the reference screenshot.
     val faLetters: List<List<KeySpec>> = listOf(
         listOf(
-            KeySpec("ص", "ض"),
-            KeySpec("ث"),
-            KeySpec("ق"),
-            KeySpec("ف"),
-            KeySpec("ع", "غ"),
-            KeySpec("ه", "ة"),
-            KeySpec("خ"),
-            KeySpec("ح"),
-            KeySpec("ج"),
-            KeySpec("چ")
+            KeySpec("ض"), KeySpec("ص"), KeySpec("ث"), KeySpec("ق"), KeySpec("ف"),
+            KeySpec("غ"), KeySpec("ع"), KeySpec("ه", "ة"), KeySpec("خ"), KeySpec("ح"), KeySpec("ج")
         ),
         listOf(
-            KeySpec("ش"),
-            KeySpec("س"),
-            KeySpec("ی", "ئ"),
-            KeySpec("ب"),
-            KeySpec("ل"),
-            KeySpec("ا", "آ"),
-            KeySpec("ت"),
-            KeySpec("ن"),
-            KeySpec("م"),
-            KeySpec("پ")
+            KeySpec("ش"), KeySpec("س"), KeySpec("ی", "ئ"), KeySpec("ب"), KeySpec("ل"),
+            KeySpec("ا", "آ"), KeySpec("ت"), KeySpec("ن"), KeySpec("م"), KeySpec("ک"), KeySpec("گ")
         ),
         listOf(
-            KeySpec("ط", "ظ"),
-            KeySpec("ز", "ژ"),
-            KeySpec("ر"),
-            KeySpec("د", "ذ"),
-            KeySpec("و", "ؤ"),
-            KeySpec("ک"),
-            KeySpec("گ")
+            KeySpec("ظ"), KeySpec("ط"), KeySpec("ژ"), KeySpec("ز"), KeySpec("ر"),
+            KeySpec("ذ"), KeySpec("د"), KeySpec("پ"), KeySpec("و", "ؤ"), KeySpec("چ")
         )
     )
 
@@ -137,6 +117,12 @@ object KeyboardData {
     )
 
     val presets: List<KbThemePreset> = listOf(
+        KbThemePreset(
+            id = "eboard",
+            nameFa = "Eboard",
+            light = tc("#1e1e1e", "#1e1e1e", "#7a7a7a", "#0b4f6c"),
+            dark = tc("#1e1e1e", "#1e1e1e", "#7a7a7a", "#0b4f6c")
+        ),
         KbThemePreset(
             id = "purple",
             nameFa = "بنفش",

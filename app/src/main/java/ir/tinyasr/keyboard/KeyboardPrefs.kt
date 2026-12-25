@@ -18,7 +18,7 @@ class KeyboardPrefs(private val context: Context) {
         }
 
     var themeId: String
-        get() = prefs.getString(KEY_THEME_ID, "purple") ?: "purple"
+        get() = prefs.getString(KEY_THEME_ID, "eboard") ?: "eboard"
         set(value) {
             prefs.edit().putString(KEY_THEME_ID, value).apply()
         }
@@ -41,6 +41,17 @@ class KeyboardPrefs(private val context: Context) {
             prefs.edit().putInt(KEY_HEIGHT_DP, value.coerceIn(MIN_HEIGHT_DP, MAX_HEIGHT_DP)).apply()
         }
 
+    init {
+        // One-time migration to the Eboard reference design.
+        if (!prefs.getBoolean(KEY_EBOARD_MIGRATED, false)) {
+            prefs.edit()
+                .putString(KEY_THEME_ID, "eboard")
+                .putBoolean(KEY_IS_DARK, true)
+                .putBoolean(KEY_EBOARD_MIGRATED, true)
+                .apply()
+        }
+    }
+
     fun resolveThemeColors(): ThemeColors {
         val preset = KeyboardData.presets.firstOrNull { it.id == themeId }
             ?: KeyboardData.presets.first()
@@ -49,7 +60,7 @@ class KeyboardPrefs(private val context: Context) {
 
     fun resetTheme() {
         prefs.edit()
-            .putString(KEY_THEME_ID, "purple")
+            .putString(KEY_THEME_ID, "eboard")
             .putInt(KEY_HEIGHT_DP, DEFAULT_HEIGHT_DP)
             .apply()
     }
@@ -60,6 +71,7 @@ class KeyboardPrefs(private val context: Context) {
         private const val KEY_THEME_ID = "theme_id"
         private const val KEY_IS_DARK = "is_dark"
         private const val KEY_HEIGHT_DP = "height_dp"
+        private const val KEY_EBOARD_MIGRATED = "eboard_migrated_v130"
 
         const val MIN_HEIGHT_DP = 260
         const val MAX_HEIGHT_DP = 460
