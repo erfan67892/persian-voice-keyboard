@@ -434,21 +434,24 @@ class TinyAsrImeService : InputMethodService() {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 dp(46)
-            )
-            setPadding(dp(8), dp(4), dp(8), dp(4))
+            ).apply {
+                leftMargin = dp(8)
+                rightMargin = dp(8)
+                topMargin = dp(4)
+                bottomMargin = dp(4)
+            }
+            setPadding(dp(8), dp(2), dp(8), dp(2))
             isSoundEffectsEnabled = false
         }
 
-        // Fixed Mic button with tiny mode badge (FA / EN+FA)
+        // Fixed Mic slot (equal 1f weight when idle tools are visible so all 4 icons space evenly)
         val micWrap = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(44), dp(38)).apply {
-                marginEnd = dp(6)
-            }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
             clipChildren = false
             clipToPadding = false
         }
         val micBtn = ImageButton(this).apply {
-            layoutParams = FrameLayout.LayoutParams(dp(38), dp(38)).apply {
+            layoutParams = FrameLayout.LayoutParams(dp(40), dp(40)).apply {
                 gravity = Gravity.CENTER
             }
             setImageResource(R.drawable.ic_mic)
@@ -466,47 +469,15 @@ class TinyAsrImeService : InputMethodService() {
         micWrap.addView(micBtn)
         row.addView(micWrap)
 
-        // Readable single-tap voice mode pill (FA / EN+)
-        val badge = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            setTypeface(null, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            setPadding(dp(6), dp(3), dp(6), dp(3))
-            includeFontPadding = false
-            contentDescription = "تغییر حالت صوتی FA یا EN+FA"
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                dp(26)
-            ).apply { marginEnd = dp(4) }
-            setOnClickListener {
-                switchMode(if (currentMode == VoiceMode.FA) VoiceMode.EN_FA else VoiceMode.FA)
-            }
-        }
-        micModeBadge = badge
-        row.addView(badge)
-
-        // Fixed "⋯" toggle so tools (emoji/clipboard/settings) are always 1 tap away
-        val moreBtn = TextView(this).apply {
-            text = "⋯"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-            setTypeface(null, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            contentDescription = "ابزارها"
-            layoutParams = LinearLayout.LayoutParams(dp(32), dp(36)).apply { marginEnd = dp(2) }
-            setOnClickListener {
-                if (isRecording) return@setOnClickListener
-                forceToolsVisible = !forceToolsVisible
-                refreshTopBarMode()
-            }
-        }
-        btnToolsToggle = moreBtn
-        row.addView(moreBtn)
+        // Keep refs null (minimal pill bar has no extra FA/EN+ or ⋯ clutter)
+        micModeBadge = null
+        btnToolsToggle = null
 
         val centerFrame = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 3f)
         }
 
-        // Mode A: Idle tools [📋] [😀] [⚙]
+        // Mode A: Idle tools [📋] [😀] [⚙] evenly spaced across remaining 3/4 width
         val tools = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -515,11 +486,13 @@ class TinyAsrImeService : InputMethodService() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         }
-        fun spacer() = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        fun wrapTool(btn: ImageButton): FrameLayout = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            addView(btn.apply {
+                layoutParams = FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER)
+            })
         }
-        tools.addView(spacer())
-        tools.addView(createToolbarIconButton(R.drawable.ic_clipboard, getString(R.string.cd_clipboard)) {
+        tools.addView(wrapTool(createToolbarIconButton(R.drawable.ic_clipboard, getString(R.string.cd_clipboard)) {
             if (isRecording) return@createToolbarIconButton
             captureCurrentClip()
             kbPanel = if (kbPanel == KbPanel.CLIPBOARD) {
@@ -528,8 +501,7 @@ class TinyAsrImeService : InputMethodService() {
             rebuildKeyboardPanel()
             applyThemeToChrome()
             refreshTopBarMode()
-        })
-        tools.addView(spacer())
+        }))
         val emojiBtn = createToolbarIconButton(R.drawable.ic_emoji, getString(R.string.cd_emoji)) {
             if (isRecording) return@createToolbarIconButton
             kbPanel = if (kbPanel == KbPanel.EMOJI) {
@@ -539,12 +511,10 @@ class TinyAsrImeService : InputMethodService() {
             applyThemeToChrome()
         }
         btnEmojiToggle = emojiBtn
-        tools.addView(emojiBtn)
-        tools.addView(spacer())
-        tools.addView(createToolbarIconButton(R.drawable.ic_settings, getString(R.string.cd_settings)) {
+        tools.addView(wrapTool(emojiBtn))
+        tools.addView(wrapTool(createToolbarIconButton(R.drawable.ic_settings, getString(R.string.cd_settings)) {
             openSettings()
-        })
-        tools.addView(spacer())
+        }))
         toolbarActionsRow = tools
         centerFrame.addView(tools)
 
@@ -724,7 +694,7 @@ class TinyAsrImeService : InputMethodService() {
     private fun captureCurrentClip() {
         try {
             val cm = clipboardManager ?: (getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager) ?: return
-            val clip: ClipData = cm.primaryClip ?: return
+            val clip: ClipData? = cm.primaryClip ?: return
             if (clip.itemCount <= 0) return
             // Respect Android 13+ sensitive clip flag (passwords/OTPs)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -793,15 +763,23 @@ class TinyAsrImeService : InputMethodService() {
     private fun applyThemeToChrome() {
         val c = colors
         kbContainer?.setBackgroundColor(c.bg)
-        topBarView?.setBackgroundColor(c.bar)
+        topBarView?.background = GradientDrawable().apply {
+            setColor(c.bar)
+            cornerRadius = dp(999).toFloat()
+        }
 
-        // Update toolbar buttons
+        // Update toolbar buttons (supports buttons inside FrameLayout wrappers)
         toolbarActionsRow?.let { row ->
             for (i in 0 until row.childCount) {
                 val child = row.getChildAt(i)
-                if (child is ImageButton) {
-                    child.background = makeKeyDrawable(Color.TRANSPARENT, dp(999).toFloat(), isTransparentBase = true)
-                    child.imageTintList = ColorStateList.valueOf(c.specialInk)
+                val btn = when (child) {
+                    is ImageButton -> child
+                    is ViewGroup -> (0 until child.childCount).map { child.getChildAt(it) }.filterIsInstance<ImageButton>().firstOrNull()
+                    else -> null
+                }
+                if (btn != null) {
+                    btn.background = makeKeyDrawable(Color.TRANSPARENT, dp(999).toFloat(), isTransparentBase = true)
+                    btn.imageTintList = ColorStateList.valueOf(c.specialInk)
                 }
             }
         }
@@ -841,19 +819,20 @@ class TinyAsrImeService : InputMethodService() {
 
     private fun updateMicVisual() {
         val mic = btnMic ?: return
-        val badge = micModeBadge ?: return
         val c = colors
 
         val effectiveMode = if (currentMode == VoiceMode.EN_FA && !modelManager.isReady(ModelKind.EN_FA) && modelManager.isReady(ModelKind.FA)) {
             VoiceMode.FA
         } else currentMode
 
-        badge.text = if (effectiveMode == VoiceMode.FA) "FA" else "EN+"
-        badge.background = GradientDrawable().apply {
-            setColor(if (isRecording) c.danger else c.accent)
-            cornerRadius = dp(6).toFloat()
+        micModeBadge?.apply {
+            text = if (effectiveMode == VoiceMode.FA) "FA" else "EN+"
+            background = GradientDrawable().apply {
+                setColor(if (isRecording) c.danger else c.accent)
+                cornerRadius = dp(6).toFloat()
+            }
+            setTextColor(if (isRecording) Color.WHITE else c.accentInk)
         }
-        badge.setTextColor(if (isRecording) Color.WHITE else c.accentInk)
 
         if (isRecording) {
             mic.background = makeKeyDrawable(c.danger, dp(999).toFloat())
@@ -861,7 +840,7 @@ class TinyAsrImeService : InputMethodService() {
             startMicPulse()
         } else {
             stopMicPulse()
-            mic.background = makeKeyDrawable(c.special, dp(999).toFloat())
+            mic.background = makeKeyDrawable(Color.TRANSPARENT, dp(999).toFloat(), isTransparentBase = true)
             mic.imageTintList = ColorStateList.valueOf(c.specialInk)
         }
     }
@@ -2008,22 +1987,9 @@ class TinyAsrImeService : InputMethodService() {
         val autoCorr = currentAutoCorrectCandidate
         val allowLearn = !isPasswordField && !isIncognitoField && !isEmailOrUriField
 
-        if (word.isNotEmpty() && autoCorr != null && autoCorr != word && !isPasswordField && !isEmailOrUriField) {
-            val suffix = getCurrentWordSuffix()
-            ic.beginBatchEdit()
-            ic.deleteSurroundingText(word.length, suffix.length)
-            ic.commitText("$autoCorr ", 1)
-            ic.endBatchEdit()
-            lastAutoCorrection = word to autoCorr
-            lastAutoSpaceFromSuggestion = true
-            if (allowLearn) {
-                suggestionEngine.learnWordAsync(autoCorr, typingLang, allowLearning = true)
-            }
-            currentAutoCorrectCandidate = null
-            updateSuggestions()
-            applyAutoCapIfNeeded()
-            return
-        }
+        // Autocorrection is disabled: keep user's typed word untouched on Space
+        @Suppress("UNUSED_VARIABLE")
+        val _ignoredAutoCorr = autoCorr
 
         lastAutoCorrection = null
         if (word.isNotEmpty() && allowLearn) {
@@ -2072,7 +2038,7 @@ class TinyAsrImeService : InputMethodService() {
             tv.text = result.items.getOrElse(idx) { "" }
             suggestionLearnedFlags.add(result.isUserLearned.getOrElse(idx) { false })
         }
-        currentAutoCorrectCandidate = result.autoCorrect
+        currentAutoCorrectCandidate = null
         refreshTopBarMode()
     }
 
@@ -2220,7 +2186,7 @@ class TinyAsrImeService : InputMethodService() {
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
-                setColor(this@TinyAsrImeService.colors.accent)
+                setColor(colors.accent)
                 cornerRadius = dp(10).toFloat()
             }
             setPadding(dp(12), dp(6), dp(12), dp(6))
@@ -2372,7 +2338,7 @@ class TinyAsrImeService : InputMethodService() {
         banner.visibility = if (visible) View.VISIBLE else View.GONE
         if (!visible) return
         banner.background = GradientDrawable().apply {
-            setColor(this@TinyAsrImeService.colors.dangerBg)
+            setColor(colors.dangerBg)
             cornerRadius = dp(8).toFloat()
         }
         statusBannerText?.text = text

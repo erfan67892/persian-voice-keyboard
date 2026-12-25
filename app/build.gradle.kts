@@ -12,8 +12,8 @@ android {
         applicationId = "ir.tinyasr.keyboard"
         minSdk = 24
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.6.1"
+        versionCode = 9
+        versionName = "1.6.2"
 
         ndk {
             abiFilters += listOf("arm64-v8a")
