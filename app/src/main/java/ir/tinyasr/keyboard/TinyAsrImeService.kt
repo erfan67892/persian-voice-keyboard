@@ -676,7 +676,7 @@ class TinyAsrImeService : InputMethodService() {
         if (isRecording) return
         try {
             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
-            val clip: ClipData? = cm.primaryClip
+            val clip: ClipData = cm.primaryClip
             if (clip != null && clip.itemCount > 0) {
                 val text = clip.getItemAt(0).coerceToText(this)?.toString()?.trim()
                 if (!text.isNullOrEmpty()) {
@@ -694,7 +694,7 @@ class TinyAsrImeService : InputMethodService() {
     private fun captureCurrentClip() {
         try {
             val cm = clipboardManager ?: (getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager) ?: return
-            val clip: ClipData? = cm.primaryClip ?: return
+            val clip: ClipData = cm.primaryClip ?: return
             if (clip.itemCount <= 0) return
             // Respect Android 13+ sensitive clip flag (passwords/OTPs)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -2186,7 +2186,7 @@ class TinyAsrImeService : InputMethodService() {
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
-                setColor(colors.accent)
+                setColor(this@TinyAsrImeService.colors.accent)
                 cornerRadius = dp(10).toFloat()
             }
             setPadding(dp(12), dp(6), dp(12), dp(6))
@@ -2338,7 +2338,7 @@ class TinyAsrImeService : InputMethodService() {
         banner.visibility = if (visible) View.VISIBLE else View.GONE
         if (!visible) return
         banner.background = GradientDrawable().apply {
-            setColor(colors.dangerBg)
+            setColor(this@TinyAsrImeService.colors.dangerBg)
             cornerRadius = dp(8).toFloat()
         }
         statusBannerText?.text = text
