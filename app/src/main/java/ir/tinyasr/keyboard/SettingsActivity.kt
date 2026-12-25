@@ -124,8 +124,17 @@ class SettingsActivity : AppCompatActivity() {
         btnThemeLight.setOnClickListener { setThemeMode(KeyboardPrefs.THEME_LIGHT) }
         btnThemeDark.setOnClickListener { setThemeMode(KeyboardPrefs.THEME_DARK) }
 
+        val switchHaptic = findViewById<MaterialSwitch>(R.id.switch_haptic)
+        val switchPreview = findViewById<MaterialSwitch>(R.id.switch_key_preview)
+        switchHaptic.isChecked = kbPrefs.hapticEnabled
+        switchPreview.isChecked = kbPrefs.keyPreviewEnabled
+        switchHaptic.setOnCheckedChangeListener { _, isChecked -> kbPrefs.hapticEnabled = isChecked }
+        switchPreview.setOnCheckedChangeListener { _, isChecked -> kbPrefs.keyPreviewEnabled = isChecked }
+
         findViewById<MaterialButton>(R.id.btn_clear_user_dict).setOnClickListener {
-            getSharedPreferences("tinyasr_user_dict", MODE_PRIVATE).edit().clear().apply()
+            val prefs = getSharedPreferences(SuggestionEngine.USER_DICT_PREFS, MODE_PRIVATE)
+            val nextVer = prefs.getInt(SuggestionEngine.KEY_DICT_VERSION, 0) + 1
+            prefs.edit().clear().putInt(SuggestionEngine.KEY_DICT_VERSION, nextVer).apply()
             Toast.makeText(this, R.string.toast_user_dict_cleared, Toast.LENGTH_SHORT).show()
         }
 

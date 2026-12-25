@@ -45,6 +45,14 @@ class KeyboardPrefs(private val context: Context) {
             prefs.edit().putInt(KEY_HEIGHT_DP, value.coerceIn(MIN_HEIGHT_DP, MAX_HEIGHT_DP)).apply()
         }
 
+    var hapticEnabled: Boolean
+        get() = prefs.getBoolean(KEY_HAPTIC, true)
+        set(value) { prefs.edit().putBoolean(KEY_HAPTIC, value).apply() }
+
+    var keyPreviewEnabled: Boolean
+        get() = prefs.getBoolean(KEY_PREVIEW, true)
+        set(value) { prefs.edit().putBoolean(KEY_PREVIEW, value).apply() }
+
     fun getRecentEmojis(): List<String> {
         val raw = prefs.getString(KEY_RECENT_EMOJIS, "") ?: ""
         if (raw.isEmpty()) return emptyList()
@@ -110,6 +118,8 @@ class KeyboardPrefs(private val context: Context) {
         private const val KEY_THEME_MODE = "theme_mode"
         private const val KEY_HEIGHT_DP = "height_dp"
         private const val KEY_RECENT_EMOJIS = "recent_emojis"
+        private const val KEY_HAPTIC = "haptic_enabled"
+        private const val KEY_PREVIEW = "key_preview_enabled"
         private const val KEY_CLIPBOARD_HISTORY = "clipboard_history"
 
         const val MAX_CLIPBOARD_ITEMS = 5

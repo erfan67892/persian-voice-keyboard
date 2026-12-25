@@ -14,6 +14,9 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.InsetDrawable
+import android.view.HapticFeedbackConstants
+import android.widget.Toast
 import android.graphics.drawable.StateListDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.Build
@@ -125,8 +128,17 @@ class TinyAsrImeService : InputMethodService() {
     private val letterKeyBindings = mutableListOf<LetterKeyBinding>()
     private var shiftKeyIcon: ImageButton? = null
 
-    // Multi-touch safe pending alt-key commit (flushed on next key down)
+    // Multi-touch safe pending alt-key commit + active long-press timer
     private var pendingDownCommit: (() -> Unit)? = null
+    private var activeLongPressRunnable: Runnable? = null
+
+    // Suggestion & auto-correct state
+    private var forceToolsVisible = false
+    private var lastAutoSpaceFromSuggestion = false
+    private var lastAutoCorrection: Pair<String, String>? = null // (original, replacement)
+    private var currentAutoCorrectCandidate: String? = null
+    private val suggestionLearnedFlags = mutableListOf<Boolean>()
+    private var btnToolsToggle: TextView? = null
 
     // Repeat backspace & long-press popup
     private var bsRepeatRunnable: Runnable? = null
@@ -278,6 +290,7 @@ class TinyAsrImeService : InputMethodService() {
         applyThemeToChrome()
         rebuildKeyboardPanel()
         updateSuggestions()
+        applyAutoCapIfNeeded()
         refreshTopBarMode()
         refreshUiState()
         captureCurrentClip()
@@ -448,23 +461,45 @@ class TinyAsrImeService : InputMethodService() {
                 true
             }
         }
+        btnMic = micBtn
+        micWrap.addView(micBtn)
+        row.addView(micWrap)
+
+        // Readable single-tap voice mode pill (FA / EN+)
         val badge = TextView(this).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 8f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
             setTypeface(null, Typeface.BOLD)
-            setPadding(dp(3), dp(0), dp(3), dp(0))
+            gravity = Gravity.CENTER
+            setPadding(dp(6), dp(3), dp(6), dp(3))
             includeFontPadding = false
-            layoutParams = FrameLayout.LayoutParams(
+            contentDescription = "تغییر حالت صوتی FA یا EN+FA"
+            layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                gravity = Gravity.BOTTOM or Gravity.END
+                dp(26)
+            ).apply { marginEnd = dp(4) }
+            setOnClickListener {
+                switchMode(if (currentMode == VoiceMode.FA) VoiceMode.EN_FA else VoiceMode.FA)
             }
         }
-        btnMic = micBtn
         micModeBadge = badge
-        micWrap.addView(micBtn)
-        micWrap.addView(badge)
-        row.addView(micWrap)
+        row.addView(badge)
+
+        // Fixed "⋯" toggle so tools (emoji/clipboard/settings) are always 1 tap away
+        val moreBtn = TextView(this).apply {
+            text = "⋯"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            contentDescription = "ابزارها"
+            layoutParams = LinearLayout.LayoutParams(dp(32), dp(36)).apply { marginEnd = dp(2) }
+            setOnClickListener {
+                if (isRecording) return@setOnClickListener
+                forceToolsVisible = !forceToolsVisible
+                refreshTopBarMode()
+            }
+        }
+        btnToolsToggle = moreBtn
+        row.addView(moreBtn)
 
         val centerFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
@@ -545,6 +580,17 @@ class TinyAsrImeService : InputMethodService() {
                     val word = text?.toString().orEmpty()
                     if (word.isNotEmpty()) applySuggestion(word)
                 }
+                setOnLongClickListener {
+                    val word = text?.toString().orEmpty()
+                    val isLearned = suggestionLearnedFlags.getOrNull(i) == true
+                    if (word.isNotEmpty() && isLearned) {
+                        suggestionEngine.forgetUserWordAsync(word, typingLang) {
+                            Toast.makeText(this@TinyAsrImeService, getString(R.string.toast_word_forgotten, word), Toast.LENGTH_SHORT).show()
+                            updateSuggestions()
+                        }
+                        true
+                    } else false
+                }
             }
             suggestionButtons.add(tv)
             sugRow.addView(tv)
@@ -572,14 +618,32 @@ class TinyAsrImeService : InputMethodService() {
             gravity = Gravity.CENTER_VERTICAL or Gravity.START
         }
         val wf = WaveformView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(96), dp(24)).apply {
-                marginStart = dp(8)
+            layoutParams = LinearLayout.LayoutParams(dp(64), dp(22)).apply {
+                marginStart = dp(6)
             }
+        }
+        val stopPill = TextView(this).apply {
+            text = getString(R.string.stop_recording)
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setTypeface(null, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#D93025"))
+                cornerRadius = dp(999).toFloat()
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                dp(30)
+            ).apply { marginStart = dp(6) }
+            setOnClickListener { stopRecording() }
         }
         recordingStatusText = recTv
         waveformView = wf
         recRow.addView(recTv)
         recRow.addView(wf)
+        recRow.addView(stopPill)
         recordingStrip = recRow
         centerFrame.addView(recRow)
 
@@ -659,7 +723,7 @@ class TinyAsrImeService : InputMethodService() {
     private fun captureCurrentClip() {
         try {
             val cm = clipboardManager ?: (getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager) ?: return
-            val clip = cm.primaryClip ?: return
+            val clip: ClipData? = cm.primaryClip ?: return
             if (clip.itemCount <= 0) return
             // Respect Android 13+ sensitive clip flag (passwords/OTPs)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -712,11 +776,12 @@ class TinyAsrImeService : InputMethodService() {
     private fun refreshTopBarMode() {
         val showRec = isRecording
         val showClip = !showRec && pendingClipboardValue != null
-        val showSug = !showRec && !showClip &&
+        val showSug = !showRec && !showClip && !forceToolsVisible &&
             !isPasswordField && !isNumericField && !isEmailOrUriField &&
             kbPanel == KbPanel.LETTERS &&
             (currentSuggestionsPrefix.isNotEmpty() || currentBigramPrevWord.isNotEmpty()) &&
             suggestionButtons.any { it.text?.isNotEmpty() == true }
+        btnToolsToggle?.visibility = if (!showRec && !showClip && !isPasswordField && !isNumericField && !isEmailOrUriField && kbPanel == KbPanel.LETTERS) View.VISIBLE else View.GONE
 
         recordingStrip?.visibility = if (showRec) View.VISIBLE else View.GONE
         clipboardPreviewRow?.visibility = if (showClip) View.VISIBLE else View.GONE
@@ -766,6 +831,8 @@ class TinyAsrImeService : InputMethodService() {
             }
         }
 
+        btnToolsToggle?.setTextColor(c.specialInk)
+        btnToolsToggle?.background = makeKeyDrawable(Color.TRANSPARENT, dp(999).toFloat(), isTransparentBase = true)
         recordingStatusText?.setTextColor(c.danger)
         waveformView?.setColors(c.danger, c.hintInk)
         updateMicVisual()
@@ -1000,23 +1067,30 @@ class TinyAsrImeService : InputMethodService() {
         // [🌐] Language switch
         row.addView(createGlobeKey(0.85f))
 
-        // [،] / [,] Single-tap comma (or @ in email fields)
+        // Wider single-tap comma (or @ in email fields)
         val commaChar = when {
             isEmailOrUriField -> "@"
             isFa -> "،"
             else -> ","
         }
-        row.addView(createSimpleTextKey(commaChar, 0.78f, keySizeSp))
+        row.addView(createSimpleTextKey(commaChar, 0.92f, keySizeSp))
 
-        // [ Space / نیم‌فاصله ] with cursor slide
-        val spaceLabel = if (isFa) "${getString(R.string.label_space_fa)} · نیم‌فاصله" else getString(R.string.label_space_en)
-        row.addView(createSpaceKey(3.45f, spaceLabel))
+        // Space bar with 24dp cursor-slide threshold
+        val spaceLabel = if (isFa) getString(R.string.label_space_fa) else getString(R.string.label_space_en)
+        row.addView(createSpaceKey(if (isFa) 2.55f else 3.25f, spaceLabel))
 
-        // [.] Period (long-press quick punctuation ؟ / !)
-        row.addView(createPeriodKey(0.75f, keySizeSp, isFa))
+        // Direct one-tap ZWNJ key for Persian letters panel
+        if (isFa) {
+            row.addView(createZwnjSymbolKey(0.88f, 10f).apply {
+                if (this is TextView) text = "‌نیم"
+            })
+        }
+
+        // Wider period key (long-press ؟ / ?)
+        row.addView(createPeriodKey(0.92f, keySizeSp, isFa))
 
         // [⏎] Dynamic Enter/Send/Search/Done/Next
-        row.addView(createEnterKey(1.35f))
+        row.addView(createEnterKey(1.28f))
         return row
     }
 
@@ -1292,10 +1366,8 @@ class TinyAsrImeService : InputMethodService() {
     }
 
     private fun keyMarginParams(weight: Float): LinearLayout.LayoutParams {
-        return LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, weight).apply {
-            marginStart = dp(2)
-            marginEnd = dp(2)
-        }
+        // Touch target fills 100% of the slot; visual gap is drawn via InsetDrawable inside makeKeyDrawable.
+        return LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, weight)
     }
 
     private fun createLetterKey(spec: KeySpec, isFa: Boolean, textSizeSp: Float): View {
@@ -1380,6 +1452,8 @@ class TinyAsrImeService : InputMethodService() {
                     committedOnDown = false
 
                     val charToCommit = formatLetterLabel(spec, isFa)
+                    performKeyHaptic(v)
+                    showKeyPreview(v, charToCommit)
                     if (spec.alt == null) {
                         commitTypedText(charToCommit)
                         committedOnDown = true
@@ -1399,6 +1473,7 @@ class TinyAsrImeService : InputMethodService() {
                             }
                         }
                         pendingDownCommit = commitFn
+                        activeLongPressRunnable = longPressRunnable
                         mainHandler.postDelayed(longPressRunnable, 360L)
                     }
                     true
@@ -1427,6 +1502,8 @@ class TinyAsrImeService : InputMethodService() {
     }
 
     private fun flushPendingDownCommit() {
+        activeLongPressRunnable?.let { mainHandler.removeCallbacks(it) }
+        activeLongPressRunnable = null
         val fn = pendingDownCommit
         pendingDownCommit = null
         fn?.invoke()
@@ -1564,7 +1641,7 @@ class TinyAsrImeService : InputMethodService() {
         var downX = 0f
         var draggingCursor = false
         var longPressedZwnj = false
-        val stepPx = dp(10).toFloat()
+        val stepPx = dp(24).toFloat()
 
         val zwnjRunnable = Runnable {
             if (draggingCursor || isRecording || typingLang != "fa") return@Runnable
@@ -1756,17 +1833,79 @@ class TinyAsrImeService : InputMethodService() {
         refreshUiState()
     }
 
+    private fun isWordChar(ch: Char): Boolean {
+        return ch.isLetterOrDigit() || ch == '\u200C' || ch == '\'' ||
+            ch in '\u064B'..'\u065F' || ch == '\u0670'
+    }
+
+    private fun shouldAutoCapEnglish(): Boolean {
+        if (typingLang != "en" || isPasswordField || isEmailOrUriField || isNumericField) return false
+        val ic = currentInputConnection ?: return false
+        val before = ic.getTextBeforeCursor(32, 0)?.toString() ?: return true
+        val trimmed = before.trimEnd()
+        if (trimmed.isEmpty()) return true
+        val last = trimmed.last()
+        return last == '.' || last == '!' || last == '?' || last == '\n'
+    }
+
+    private fun applyAutoCapIfNeeded() {
+        if (typingLang != "en" || shiftState == ShiftState.CAPS) return
+        val wantShift = shouldAutoCapEnglish()
+        if (wantShift && shiftState == ShiftState.OFF) {
+            shiftState = ShiftState.ON
+            updateShiftVisualsInPlace()
+        }
+    }
+
     private fun commitTypedText(text: String) {
         if (isRecording) return
+        val ic = currentInputConnection ?: return
         hasComposingText = false
         pendingClipboardValue = null
-        currentInputConnection?.commitText(text, 1)
+        forceToolsVisible = false
+        lastAutoCorrection = null
+
+        val isClosingPunct = text.length == 1 && text[0] in setOf('.', '،', ',', '؟', '?', '!', '؛', ';', ':')
+        if (isClosingPunct && lastAutoSpaceFromSuggestion) {
+            val prevChar = ic.getTextBeforeCursor(1, 0)?.toString()
+            if (prevChar == " ") {
+                ic.deleteSurroundingText(1, 0)
+            }
+        }
+        lastAutoSpaceFromSuggestion = false
+        ic.commitText(text, 1)
         updateSuggestions()
+        if (text == " " || text == "." || text == "!" || text == "?") {
+            applyAutoCapIfNeeded()
+        }
     }
 
     private fun commitSpaceAndLearn() {
+        if (isRecording) return
+        val ic = currentInputConnection ?: return
         val word = getCurrentWordPrefix()
-        if (word.isNotEmpty() && !isPasswordField && !isIncognitoField && !isEmailOrUriField) {
+        val autoCorr = currentAutoCorrectCandidate
+        val allowLearn = !isPasswordField && !isIncognitoField && !isEmailOrUriField
+
+        if (word.isNotEmpty() && autoCorr != null && autoCorr != word && !isPasswordField && !isEmailOrUriField) {
+            val suffix = getCurrentWordSuffix()
+            ic.beginBatchEdit()
+            ic.deleteSurroundingText(word.length, suffix.length)
+            ic.commitText("$autoCorr ", 1)
+            ic.endBatchEdit()
+            lastAutoCorrection = word to autoCorr
+            lastAutoSpaceFromSuggestion = true
+            if (allowLearn) {
+                suggestionEngine.learnWordAsync(autoCorr, typingLang, allowLearning = true)
+            }
+            currentAutoCorrectCandidate = null
+            updateSuggestions()
+            applyAutoCapIfNeeded()
+            return
+        }
+
+        lastAutoCorrection = null
+        if (word.isNotEmpty() && allowLearn) {
             suggestionEngine.learnWordAsync(word, typingLang, allowLearning = true)
             val prevBefore = getPreviousWord(skipTrailingWord = true)
             if (prevBefore.isNotEmpty()) {
@@ -1776,48 +1915,53 @@ class TinyAsrImeService : InputMethodService() {
         commitTypedText(" ")
     }
 
-    /**
-     * Extracts ONLY trailing letters/digits/ZWNJ before the cursor so surrounding
-     * punctuation (e.g. «سلام or خوبی؟) is never deleted by applySuggestion().
-     */
     private fun getCurrentWordPrefix(): String {
         val ic = currentInputConnection ?: return ""
         val before = ic.getTextBeforeCursor(40, 0)?.toString() ?: return ""
-        if (before.isEmpty()) return ""
         var i = before.length - 1
-        while (i >= 0) {
-            val ch = before[i]
-            if (ch.isLetterOrDigit() || ch == '\u200C' || ch == '\'') {
-                i--
-            } else {
-                break
-            }
-        }
+        while (i >= 0 && isWordChar(before[i])) i--
         return before.substring(i + 1)
     }
 
-    /** Returns the word immediately before the cursor's trailing whitespace (or before the active word). */
+    private fun getCurrentWordSuffix(): String {
+        val ic = currentInputConnection ?: return ""
+        val after = ic.getTextAfterCursor(40, 0)?.toString() ?: return ""
+        var i = 0
+        while (i < after.length && isWordChar(after[i])) i++
+        return after.substring(0, i)
+    }
+
     private fun getPreviousWord(skipTrailingWord: Boolean = false): String {
         val ic = currentInputConnection ?: return ""
         val before = ic.getTextBeforeCursor(80, 0)?.toString() ?: return ""
-        if (before.isEmpty()) return ""
         var i = before.length - 1
         if (skipTrailingWord) {
-            while (i >= 0 && (before[i].isLetterOrDigit() || before[i] == '\u200C' || before[i] == '\'')) i--
+            while (i >= 0 && isWordChar(before[i])) i--
         }
-        // Skip trailing spaces / newlines
         while (i >= 0 && before[i].isWhitespace()) i--
         if (i < 0) return ""
         val end = i + 1
-        while (i >= 0 && (before[i].isLetterOrDigit() || before[i] == '\u200C' || before[i] == '\'')) i--
+        while (i >= 0 && isWordChar(before[i])) i--
         return before.substring(i + 1, end)
+    }
+
+    private fun applySuggestionResult(result: SuggestionResult) {
+        suggestionLearnedFlags.clear()
+        suggestionButtons.forEachIndexed { idx, tv ->
+            tv.text = result.items.getOrElse(idx) { "" }
+            suggestionLearnedFlags.add(result.isUserLearned.getOrElse(idx) { false })
+        }
+        currentAutoCorrectCandidate = result.autoCorrect
+        refreshTopBarMode()
     }
 
     private fun updateSuggestions() {
         if (isPasswordField || isNumericField || isEmailOrUriField || kbPanel != KbPanel.LETTERS) {
             currentSuggestionsPrefix = ""
             currentBigramPrevWord = ""
+            currentAutoCorrectCandidate = null
             suggestionButtons.forEach { it.text = "" }
+            suggestionLearnedFlags.clear()
             refreshTopBarMode()
             return
         }
@@ -1826,27 +1970,24 @@ class TinyAsrImeService : InputMethodService() {
         if (prefix.isEmpty()) {
             val prevWord = getPreviousWord(skipTrailingWord = false)
             currentBigramPrevWord = prevWord
+            currentAutoCorrectCandidate = null
             if (prevWord.isEmpty()) {
                 suggestionButtons.forEach { it.text = "" }
+                suggestionLearnedFlags.clear()
                 refreshTopBarMode()
                 return
             }
-            suggestionEngine.predictNextAsync(prevWord, typingLang) { resultPrev, ordered ->
+            suggestionEngine.predictNextAsync(prevWord, typingLang) { resultPrev, result ->
                 if (currentSuggestionsPrefix.isNotEmpty() || resultPrev != currentBigramPrevWord) return@predictNextAsync
-                suggestionButtons.forEachIndexed { idx, tv ->
-                    tv.text = ordered.getOrElse(idx) { "" }
-                }
-                refreshTopBarMode()
+                applySuggestionResult(result)
             }
             return
         }
         currentBigramPrevWord = ""
-        suggestionEngine.suggestAsync(prefix, typingLang) { resultPrefix, ordered ->
+        val prevContext = getPreviousWord(skipTrailingWord = true)
+        suggestionEngine.suggestAsync(prefix, prevContext, typingLang) { resultPrefix, result ->
             if (resultPrefix != currentSuggestionsPrefix) return@suggestAsync
-            suggestionButtons.forEachIndexed { idx, tv ->
-                tv.text = ordered.getOrElse(idx) { "" }
-            }
-            refreshTopBarMode()
+            applySuggestionResult(result)
         }
     }
 
@@ -1854,13 +1995,16 @@ class TinyAsrImeService : InputMethodService() {
         if (word.isEmpty() || isRecording) return
         val ic = currentInputConnection ?: return
         val prefix = getCurrentWordPrefix()
+        val suffix = getCurrentWordSuffix()
         ic.beginBatchEdit()
-        if (prefix.isNotEmpty()) {
-            ic.deleteSurroundingText(prefix.length, 0)
+        if (prefix.isNotEmpty() || suffix.isNotEmpty()) {
+            ic.deleteSurroundingText(prefix.length, suffix.length)
         }
         ic.commitText("$word ", 1)
         ic.endBatchEdit()
         hasComposingText = false
+        lastAutoSpaceFromSuggestion = true
+        lastAutoCorrection = null
         if (!isPasswordField && !isIncognitoField) {
             suggestionEngine.learnWordAsync(word, typingLang, allowLearning = true)
             val prevForBi = if (prefix.isEmpty()) currentBigramPrevWord else getPreviousWord(skipTrailingWord = true)
@@ -1869,29 +2013,65 @@ class TinyAsrImeService : InputMethodService() {
             }
         }
         updateSuggestions()
+        applyAutoCapIfNeeded()
     }
 
-    /** Grapheme-cluster-safe backspace (deletes composite ZWJ emojis in one tap). */
+    /** Grapheme-cluster-safe backspace with explicit ZWNJ-only deletion and auto-correct undo. */
     private fun handleBackspace() {
         val ic = currentInputConnection ?: return
+        // Backspace right after an auto-correction restores the original typed word
+        val pendingUndo = lastAutoCorrection
+        if (pendingUndo != null) {
+            val (original, replacement) = pendingUndo
+            val tail = ic.getTextBeforeCursor(replacement.length + 1, 0)?.toString()
+            if (tail == "$replacement ") {
+                ic.beginBatchEdit()
+                ic.deleteSurroundingText(tail.length, 0)
+                ic.commitText(original, 1)
+                ic.endBatchEdit()
+                lastAutoCorrection = null
+                lastAutoSpaceFromSuggestion = false
+                updateSuggestions()
+                return
+            }
+            lastAutoCorrection = null
+        }
+
+        lastAutoSpaceFromSuggestion = false
         val selected = ic.getSelectedText(0)
         if (!selected.isNullOrEmpty()) {
             ic.commitText("", 1)
         } else {
             val before = ic.getTextBeforeCursor(24, 0)?.toString()
             if (!before.isNullOrEmpty()) {
-                val bi = BreakIterator.getCharacterInstance()
-                bi.setText(before)
-                val end = bi.last()
-                val start = bi.previous()
-                val deleteLen = if (start != BreakIterator.DONE && end > start) end - start else 1
-                ic.deleteSurroundingText(deleteLen, 0)
+                if (before.last() == '\u200C') {
+                    // Delete ONLY ZWNJ, never the preceding Persian letter
+                    ic.deleteSurroundingText(1, 0)
+                } else {
+                    val bi = BreakIterator.getCharacterInstance()
+                    bi.setText(before)
+                    val end = bi.last()
+                    val start = bi.previous()
+                    val deleteLen = if (start != BreakIterator.DONE && end > start) end - start else 1
+                    ic.deleteSurroundingText(deleteLen, 0)
+                }
             } else {
                 ic.deleteSurroundingText(1, 0)
             }
         }
         hasComposingText = false
         updateSuggestions()
+        applyAutoCapIfNeeded()
+    }
+
+    private fun performKeyHaptic(view: View) {
+        if (!kbPrefs.hapticEnabled) return
+        view.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
+    }
+
+    private fun showKeyPreview(anchor: View, label: String) {
+        if (!kbPrefs.keyPreviewEnabled || label.isEmpty()) return
+        showAltPopup(anchor, label)
     }
 
     private fun handleEnter() {
@@ -1919,7 +2099,7 @@ class TinyAsrImeService : InputMethodService() {
             setTypeface(null, Typeface.BOLD)
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
-                setColor(this@TinyAsrImeService.colors.accent)
+                setColor(colors.accent)
                 cornerRadius = dp(10).toFloat()
             }
             setPadding(dp(12), dp(6), dp(12), dp(6))
@@ -1990,9 +2170,17 @@ class TinyAsrImeService : InputMethodService() {
             setColor(pressedColor)
             cornerRadius = radiusPx
         }
-        return StateListDrawable().apply {
+        val sld = StateListDrawable().apply {
             addState(intArrayOf(android.R.attr.state_pressed), pressed)
             addState(intArrayOf(), normal)
+        }
+        return if (isTransparentBase) {
+            sld
+        } else {
+            StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_pressed), InsetDrawable(pressed, dp(2), dp(2), dp(2), dp(2)))
+                addState(intArrayOf(), InsetDrawable(normal, dp(2), dp(2), dp(2), dp(2)))
+            }
         }
     }
 
@@ -2063,7 +2251,7 @@ class TinyAsrImeService : InputMethodService() {
         banner.visibility = if (visible) View.VISIBLE else View.GONE
         if (!visible) return
         banner.background = GradientDrawable().apply {
-            setColor(this@TinyAsrImeService.colors.dangerBg)
+            setColor(colors.dangerBg)
             cornerRadius = dp(8).toFloat()
         }
         statusBannerText?.text = text

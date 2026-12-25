@@ -60,7 +60,11 @@
     <string name="theme_mode_system">سیستم</string>
     <string name="theme_mode_light">روشن</string>
     <string name="theme_mode_dark">تیره</string>
+    <string name="toggle_haptic">لرزش ملایم کلیدها</string>
+    <string name="toggle_key_preview">پیش‌نمایش حرف هنگام لمس</string>
     <string name="btn_clear_user_dict">پاک‌سازی کلمات یادگرفته‌شده</string>
+    <string name="toast_word_forgotten">«%1$s» از حافظه حذف شد</string>
+    <string name="stop_recording">توقف ضبط</string>
     <string name="toast_user_dict_cleared">فرهنگ لغت شخصی پاک شد</string>
 
     <string name="section_glossary">واژه‌نامه تبدیل فارسی به انگلیسی</string>
